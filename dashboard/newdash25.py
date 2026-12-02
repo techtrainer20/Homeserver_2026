@@ -2314,57 +2314,99 @@ def _compose_server_photo(path, w, h):
 def photo_manager_worker(img_width, img_height):
     headers = {"User-Agent": "Mozilla/5.0"}
     picsum_url = f"https://picsum.photos/{img_width}/{img_height}"
-    bing_api = "https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=en-IN"
+    bing_markets = ["en-IN", "en-US", "ja-JP", "en-GB"]
+    market_idx = 0
     backoff = 15
+    last_rotate_ts = 0.0
+    seen_bing = set()
+    fetch_toggle = 0
+
+    def _save_fit_jpeg(raw_bytes, dst_path):
+        img = Image.open(BytesIO(raw_bytes))
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        img = ImageOps.fit(img, (img_width, img_height), method=RESAMPLE_MODE)
+        tmp_p = dst_path + ".tmp"
+        img.save(tmp_p, "JPEG", quality=84, optimize=True)
+        os.replace(tmp_p, dst_path)
 
     while True:
-        sleep_sec = 60
+        sleep_sec = 45
         try:
+            now_ts = time.time()
             files = sorted(glob.glob(f"{IMG_CACHE_DIR}/*.jpg"), key=os.path.getmtime)
-            max_cache = CONFIG["slideshow"].get("max_cached_files", 10)
+            max_cache = max(8, int(CONFIG["slideshow"].get("max_cached_files", 12)))
+
+            # Expire stale images older than 3 days so old Bing photos never get stuck
+            for fpath in list(files):
+                try:
+                    if len(files) > 3 and (now_ts - os.path.getmtime(fpath)) > 3 * 86400:
+                        os.remove(fpath)
+                        files.remove(fpath)
+                except Exception:
+                    pass
+
             while len(files) > max_cache:
                 try:
                     os.remove(files[0])
                     files.pop(0)
-                except: break
+                except Exception:
+                    break
 
-            if len(files) < max_cache:
+            # Continuously rotate in fresh images even when cache is full (every 90s)
+            need_fresh = (len(files) < max_cache) or ((now_ts - last_rotate_ts) >= 90)
+            if need_fresh:
                 downloaded = False
-                try:
-                    rb = HTTP_SESSION.get(bing_api, timeout=(5, 12), headers=headers)
-                    if rb.status_code == 200:
-                        existing = {os.path.basename(f) for f in files}
-                        for item in rb.json().get("images", []):
-                            sd = item.get("startdate", str(int(time.time())))
-                            fname = f"bing_{sd}.jpg"
-                            if fname in existing:
-                                continue
-                            img_url = "https://www.bing.com" + item["url"]
-                            ri = HTTP_SESSION.get(img_url, timeout=(6, 15), headers=headers)
-                            if ri.status_code == 200:
-                                img = Image.open(BytesIO(ri.content))
-                                if img.mode != "RGB":
-                                    img = img.convert("RGB")
-                                dst = os.path.join(IMG_CACHE_DIR, fname)
-                                img.save(dst, quality=90)
-                                downloaded = True
-                                backoff = 15
-                                sleep_sec = 5
-                                break
-                except Exception as be:
-                    log_net_error("bing_photo", f"Bing photo fetch error: {be}")
+                prefer_picsum = (len(files) >= 4 and (fetch_toggle % 2 == 1))
+                fetch_toggle += 1
 
-                if not downloaded and len(files) < 2:
-                    rand_id = random.randint(1000, 999999)
+                if not prefer_picsum:
+                    try:
+                        mkt = bing_markets[market_idx % len(bing_markets)]
+                        market_idx += 1
+                        bing_api = f"https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&mkt={mkt}"
+                        rb = HTTP_SESSION.get(bing_api, timeout=(5, 10), headers=headers)
+                        if rb.status_code == 200:
+                            existing = {os.path.basename(f) for f in files}
+                            for item in rb.json().get("images", []):
+                                urlbase = item.get("urlbase", "")
+                                sd = item.get("startdate", str(int(now_ts)))
+                                h_tag = str(abs(hash(urlbase)) % 100000)
+                                fname = f"bing_{sd}_{h_tag}.jpg"
+                                if fname in existing or fname in seen_bing:
+                                    continue
+                                img_url = "https://www.bing.com" + item["url"]
+                                ri = HTTP_SESSION.get(img_url, timeout=(6, 12), headers=headers)
+                                if ri.status_code == 200 and len(ri.content) > 4096:
+                                    dst = os.path.join(IMG_CACHE_DIR, fname)
+                                    _save_fit_jpeg(ri.content, dst)
+                                    seen_bing.add(fname)
+                                    if len(seen_bing) > 120:
+                                        seen_bing.clear()
+                                    downloaded = True
+                                    break
+                    except Exception as be:
+                        log_net_error("bing_photo", f"Bing photo fetch error: {be}")
+
+                if not downloaded:
+                    rand_id = random.randint(1000, 9999999)
                     r = HTTP_SESSION.get(f"{picsum_url}?random={rand_id}", timeout=(5, 12), headers=headers, allow_redirects=True)
-                    if r.status_code == 200:
-                        img = Image.open(BytesIO(r.content))
-                        if img.mode != "RGB":
-                            img = img.convert("RGB")
-                        dst = os.path.join(IMG_CACHE_DIR, f"{int(time.time())}_{rand_id}.jpg")
-                        img.save(dst, quality=90)
-                        backoff = 15
-                        sleep_sec = 5
+                    if r.status_code == 200 and len(r.content) > 4096:
+                        dst = os.path.join(IMG_CACHE_DIR, f"fresh_{int(now_ts)}_{rand_id}.jpg")
+                        _save_fit_jpeg(r.content, dst)
+                        downloaded = True
+
+                if downloaded:
+                    last_rotate_ts = time.time()
+                    backoff = 15
+                    files = sorted(glob.glob(f"{IMG_CACHE_DIR}/*.jpg"), key=os.path.getmtime)
+                    while len(files) > max_cache:
+                        try:
+                            os.remove(files[0])
+                            files.pop(0)
+                        except Exception:
+                            break
+                    sleep_sec = 4 if len(files) < max_cache else 90
         except Exception as e:
             log_net_error("photo_mgr", f"Photo manager error (retry in {backoff}s): {e}")
             sleep_sec = backoff
@@ -5310,8 +5352,19 @@ class DashboardApp:
 
             if cache_files:
                 prev = getattr(self, "last_photo_path", None)
-                choices = [f for f in cache_files if f != prev] if len(cache_files) > 1 else cache_files
-                target_img_path = random.choice(choices)
+                deck = getattr(self, "_photo_deck", [])
+                known_set = getattr(self, "_photo_known", set())
+                cur_set = set(cache_files)
+                brand_new = [f for f in sorted(cur_set - known_set, key=os.path.getmtime, reverse=True)]
+                deck = brand_new + [f for f in deck if f in cur_set]
+                if not deck:
+                    deck = list(cache_files)
+                    random.shuffle(deck)
+                    if len(deck) > 1 and deck[0] == prev:
+                        deck.append(deck.pop(0))
+                target_img_path = deck.pop(0)
+                self._photo_deck = deck
+                self._photo_known = cur_set
                 is_local = False
             else:
                 fallback_srv = list_server_photos()
@@ -5330,7 +5383,7 @@ class DashboardApp:
                     self.slideshow_canvas.image = tk_img
                     self.last_photo_path = target_img_path
 
-                    cap_text = os.path.basename(target_img_path) if is_local else "Bing Daily / Gallery"
+                    cap_text = os.path.basename(target_img_path) if is_local else ("Bing Daily" if os.path.basename(target_img_path).startswith("bing_") else "Fresh Gallery")
                     self.slideshow_canvas.itemconfig(self.photo_caption_id, text=safe_tcl(cap_text))
                     bbox = self.slideshow_canvas.bbox(self.photo_caption_id)
                     if bbox:
