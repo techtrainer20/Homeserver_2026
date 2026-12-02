@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-newdash25.py (v1.5) - Redesigned, Modular, Low-overhead Fullscreen Dashboard
+newdash25.py (v1.9) - Redesigned, Modular, Low-overhead Fullscreen Dashboard
 Engineered for Lenovo S10e (Debian i686, 1024x576 resolution, ~1GB RAM).
 Strictly BMP-compliant (U+0000 to U+FFFF) for Debian 32-bit Tcl/Tk.
 """
 
-DASHBOARD_VERSION = "1.5"
+DASHBOARD_VERSION = "1.9"
 
 import os
 import sys
@@ -2768,6 +2768,7 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
     <div class="card">
       <h2>Server Apps</h2>
       <div class="links-grid">
+        <a class="link-btn" id="lnkCin" style="grid-column: span 2; border-color:#E50914; color:#FCA5A5; background:#230B10;" target="_blank">Projector Cinema Theater (:8096)</a>
         <a class="link-btn" id="lnkFb" target="_blank">FileBrowser (:8080)</a>
         <a class="link-btn" id="lnkCp" target="_blank">Copyparty (:3923)</a>
         <a class="link-btn" id="lnkAg" target="_blank">AdGuard Home (:8081)</a>
@@ -2827,6 +2828,7 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
 <script>
   const token = {js_token};
   const host = window.location.hostname || "192.168.1.100";
+  document.getElementById("lnkCin").href = "http://" + host + ":8096/";
   document.getElementById("lnkFb").href = "http://" + host + ":8080/";
   document.getElementById("lnkCp").href = "http://" + host + ":3923/";
   document.getElementById("lnkAg").href = "http://" + host + ":8081/";

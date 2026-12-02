@@ -1,0 +1,12 @@
+# Copy to /etc/vickyhome-cinema.conf (chmod 0640)
+# Lightweight Projector Cinema Media Server (:8096)
+PORT=8096
+HOST=0.0.0.0
+MEDIA_ROOT=/home/shared
+STATE_DIR=/var/lib/vickyhome-cinema
+CACHE_DIR=/var/cache/vickyhome-cinema
+MAX_THUMBS=250
+
+# Optional: link to Wall Dashboard (:8765) so Cinema Mode dims the S10e screen during movie night
+DASH_URL=http://127.0.0.1:8765
+DASH_TOKEN=CHANGE_ME_TOKEN

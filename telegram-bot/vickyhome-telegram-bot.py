@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Hardened, read-only 2-way Telegram monitoring & dashboard control bot for vickyhome (v1.5)."""
+"""Hardened, read-only 2-way Telegram monitoring & dashboard control bot for vickyhome (v1.9)."""
 
-BOT_VERSION = "1.5"
+BOT_VERSION = "1.9"
 
 import base64
 from collections import Counter, deque
@@ -78,6 +78,7 @@ MONITORED_SERVICES = [
     ("Tailscale", "tailscaled.service"),
     ("Copyparty", "copyparty.service"),
     ("FileBrowser", "filebrowser.service"),
+    ("Projector Cinema", "vickyhome-cinema.service"),
     ("Samba SMB", "smbd.service"),
     ("Samba NMB", "nmbd.service"),
     ("SSH Server", "ssh.service"),
@@ -94,6 +95,7 @@ BOT_COMMANDS = [
     {"command": "brightness", "description": "Set wall brightness (20-100)"},
     {"command": "timer", "description": "Wall countdown timer (/timer 10 or cancel)"},
     {"command": "night", "description": "Toggle minimal Night Clock screen (on/off)"},
+    {"command": "cinema", "description": "Projector Cinema status & Cinema Mode (on/off)"},
     {"command": "health", "description": "Server 0-100 health score & warnings"},
     {"command": "security_on", "description": "Arm USB webcam motion & person security"},
     {"command": "security_off", "description": "Disarm USB webcam security monitoring"},
@@ -1128,7 +1130,8 @@ def cmd_help(_cfg):
         "/banner <text|clear> - Show banner (!prefix = urgent red)\n"
         "/brightness <20-100> - Adjust wall screen brightness\n"
         "/timer <mins|cancel> - Start/cancel wall countdown timer\n"
-        "/night <on|off|toggle> - Minimal Night Clock screen\n\n"
+        "/night <on|off|toggle> - Minimal Night Clock screen\n"
+        "/cinema [on|off] - Projector Cinema (:8096) status & Cinema Mode\n\n"
         "Security Camera (External USB HD Webcam):\n"
         "/security_on (or send 'security') - Arm motion & person detection\n"
         "/security_off - Disarm monitoring & turn camera off\n"
@@ -1337,6 +1340,40 @@ def cmd_night(cfg, arg):
         payload = {}
     res, err = dash_api(cfg, "/api/night_sleep", method="POST", payload=payload)
     return f"Dashboard error: {err}" if err else res.get("status", "Night clock updated")
+
+
+def cmd_cinema(cfg, arg):
+    cin_url = cfg.get("CINEMA_URL", "http://127.0.0.1:8096").rstrip("/")
+    raw = (arg or "").strip().lower()
+    if raw in ("on", "off", "toggle"):
+        payload = {} if raw == "toggle" else {"enabled": (raw == "on")}
+        req = urllib.request.Request(
+            f"{cin_url}/api/cinema_mode",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Connection": "close"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=4) as r:
+                res = json.loads(r.read().decode("utf-8"))
+            return res.get("status", "Cinema Mode updated")
+        except Exception as e:
+            return f"Projector Cinema unreachable ({e})"
+    try:
+        with urllib.request.urlopen(f"{cin_url}/api/library", timeout=4) as r:
+            lib = json.loads(r.read().decode("utf-8"))
+        total = lib.get("total", 0)
+        cont = len(lib.get("continue_watching") or [])
+        usb = len(lib.get("usb_movies") or [])
+        cm = "ON" if lib.get("cinema_mode") else "OFF"
+        return (
+            f"VickyHome Projector Cinema v{lib.get('version', '?')}\n"
+            f"Movies/Videos: {total} | Continue Watching: {cont} | USB: {usb}\n"
+            f"Cinema Mode: {cm}\n"
+            f"Tip: /cinema on (dims wall screen) or /cinema off"
+        )
+    except Exception as e:
+        return f"Projector Cinema (:8096) offline ({e})"
 
 
 def parse_security_schedule(spec):
@@ -2833,6 +2870,8 @@ def handle_message(cfg, token, owner_chat_id, msg):
         reply = cmd_timer(cfg, rest)
     elif head == "/night":
         reply = cmd_night(cfg, rest)
+    elif head == "/cinema":
+        reply = cmd_cinema(cfg, rest)
     elif head == "/ai":
         if not rest:
             reply = "Usage: /ai <your question>\nTip: you can also send normal text without / to ask AI!"

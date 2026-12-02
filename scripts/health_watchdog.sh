@@ -86,6 +86,7 @@ CORE_UNITS=(
     "AdGuardHome.service"
     "filebrowser.service"
     "copyparty.service"
+    "vickyhome-cinema.service"
     "smbd.service"
     "tailscaled.service"
     "vickyhome-telegram-bot.service"

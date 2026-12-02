@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""Automated verification suite for homeserver_2026 v1.9 (Dashboard, Remote, Bot, Auth & Projector Cinema)."""
+
+import ast
+import importlib.util
+import json
+import os
+import py_compile
+import tempfile
+import threading
+import types
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_module(name, path, stub_missing=False):
+    import sys
+
+    if stub_missing:
+        for mod_name in (
+            "PIL", "PIL.Image", "PIL.ImageTk", "PIL.ImageOps", "PIL.ImageEnhance", "PIL.ImageFilter",
+            "requests", "requests.adapters", "urllib3", "urllib3.util", "urllib3.util.retry",
+            "feedparser", "tkinter",
+        ):
+            if mod_name not in sys.modules:
+                try:
+                    __import__(mod_name)
+                except Exception:
+                    stub = types.ModuleType(mod_name)
+                    if mod_name == "PIL.Image":
+                        class _Resampling:
+                            LANCZOS = 1
+                        stub.Resampling = _Resampling
+                    elif mod_name == "requests":
+                        class _Session:
+                            def __init__(self):
+                                self.headers = {}
+                            def mount(self, *a, **kw):
+                                pass
+                        stub.Session = _Session
+                    elif mod_name == "requests.adapters":
+                        class _HTTPAdapter:
+                            def __init__(self, *a, **kw):
+                                pass
+                        stub.HTTPAdapter = _HTTPAdapter
+                    elif mod_name == "urllib3.util.retry":
+                        class _Retry:
+                            def __init__(self, *a, **kw):
+                                pass
+                        stub.Retry = _Retry
+                    elif mod_name == "tkinter":
+                        stub.Canvas = object
+                        stub.Frame = object
+                        stub.Label = object
+                    sys.modules[mod_name] = stub
+        if "PIL" in sys.modules and "PIL.Image" in sys.modules:
+            sys.modules["PIL"].Image = sys.modules["PIL.Image"]
+            sys.modules["PIL"].ImageTk = sys.modules.get("PIL.ImageTk")
+            sys.modules["PIL"].ImageOps = sys.modules.get("PIL.ImageOps")
+            sys.modules["PIL"].ImageEnhance = sys.modules.get("PIL.ImageEnhance")
+            sys.modules["PIL"].ImageFilter = sys.modules.get("PIL.ImageFilter")
+
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestSyntaxAndBMP(unittest.TestCase):
+    def test_python_files_compile(self):
+        targets = [
+            REPO_ROOT / "dashboard" / "newdash25.py",
+            REPO_ROOT / "cinema" / "vickyhome-cinema.py",
+            REPO_ROOT / "telegram-bot" / "vickyhome-telegram-bot.py",
+            REPO_ROOT / "telegram-bot" / "vickyhome-auth-alert.py",
+        ]
+        for path in targets:
+            py_compile.compile(str(path), doraise=True)
+
+    def test_dashboard_is_strictly_bmp(self):
+        src = (REPO_ROOT / "dashboard" / "newdash25.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        non_bmp = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                for ch in node.value:
+                    if ord(ch) > 0xFFFF:
+                        non_bmp.append((getattr(node, "lineno", 0), hex(ord(ch))))
+        self.assertEqual(non_bmp, [], f"Found non-BMP chars in newdash25.py: {non_bmp[:5]}")
+
+    def test_example_config_json_valid(self):
+        cfg_path = REPO_ROOT / "dashboard" / "dashboard_config.example.json"
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertIn("minimal_clock_screen", data["night_mode"])
+        self.assertIn("cpu_temp_warn_c", data["alerts"])
+        self.assertIn("ram_warn_percent", data["alerts"])
+        self.assertIn("disk_warn_percent", data["alerts"])
+
+    def test_linux_scripts_have_lf_endings_and_shebang(self):
+        sh_files = [
+            REPO_ROOT / "install.sh",
+            REPO_ROOT / "dashboard" / "start_dashboard.sh",
+            REPO_ROOT / "scripts" / "health_watchdog.sh",
+            REPO_ROOT / "scripts" / "backup_configs.sh",
+            REPO_ROOT / "scripts" / "update.sh",
+        ]
+        for p in sh_files:
+            raw = p.read_bytes()
+            self.assertTrue(raw.startswith(b"#!/bin/bash\n"), f"{p.name} must start with LF #!/bin/bash")
+            self.assertNotIn(b"\r\n", raw, f"{p.name} contains CRLF line endings")
+
+
+class TestFullStackV19(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmpdir = tempfile.TemporaryDirectory()
+        cls._orig_home = os.environ.get("HOME")
+        cls._orig_userprofile = os.environ.get("USERPROFILE")
+        os.environ["HOME"] = cls.tmpdir.name
+        os.environ["USERPROFILE"] = cls.tmpdir.name
+
+        cls.dash = _load_module("newdash25_v19", REPO_ROOT / "dashboard" / "newdash25.py", stub_missing=True)
+        cls.cinema = _load_module("cinema_v19", REPO_ROOT / "cinema" / "vickyhome-cinema.py")
+        cls.bot = _load_module("tgbot_v19", REPO_ROOT / "telegram-bot" / "vickyhome-telegram-bot.py")
+        cls.auth = _load_module("auth_v19", REPO_ROOT / "telegram-bot" / "vickyhome-auth-alert.py")
+
+        # 1. Start isolated Dashboard Phone Remote server
+        cls.dash.CONFIG_PATH = os.path.join(cls.tmpdir.name, "dashboard_config.json")
+        cls.dash.EVENTS_PATH = os.path.join(cls.tmpdir.name, "dashboard_events.json")
+        cls.dash.LOG_PATH = os.path.join(cls.tmpdir.name, "dash.log")
+        cls.dash.CONFIG["phone_control"]["token"] = "TEST_SECRET_TOKEN_19"
+        cls.dash.CONFIG["adguard"]["password"] = "SUPER_SECRET_AGH"
+        cls.dash.save_config_atomic(cls.dash.CONFIG)
+        cls.dash.log_msg("v1.9 test log line")
+
+        cls.server = cls.dash._ThreadingHTTPServer(("127.0.0.1", 0), cls.dash.PhoneControlHandler)
+        cls.port = cls.server.server_address[1]
+        cls.base_url = f"http://127.0.0.1:{cls.port}"
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+        # 2. Set up isolated Projector Cinema library + HTTP server
+        cls.media_dir = Path(cls.tmpdir.name) / "shared"
+        (cls.media_dir / "Movies").mkdir(parents=True)
+        (cls.media_dir / "USB-Drive").mkdir(parents=True)
+        (cls.media_dir / "Movies" / "Interstellar.2014.mp4").write_bytes(b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" * 10)
+        (cls.media_dir / "Movies" / "Interstellar.2014.en.srt").write_text(
+            "1\n00:00:01,500 --> 00:00:04,250\nStay!<script>alert(1)</script>\n",
+            encoding="utf-8",
+        )
+        (cls.media_dir / "USB-Drive" / "Vacation_Clip.mkv").write_bytes(b"MKVDATA" * 40)
+
+        cin_cfg = {
+            "HOST": "127.0.0.1",
+            "PORT": "0",
+            "MEDIA_ROOT": str(cls.media_dir),
+            "STATE_DIR": os.path.join(cls.tmpdir.name, "cinema_state"),
+            "CACHE_DIR": os.path.join(cls.tmpdir.name, "cinema_cache"),
+            "DASH_URL": cls.base_url,
+            "DASH_TOKEN": "TEST_SECRET_TOKEN_19",
+        }
+        cls.cin_engine = cls.cinema.CinemaEngine(cin_cfg)
+        cls.cin_engine.has_ffmpeg = False  # deterministic SVG fallback test
+        cls.cin_server = cls.cinema._ThreadingCinemaServer(
+            ("127.0.0.1", 0), cls.cinema.make_cinema_handler(cls.cin_engine)
+        )
+        cls.cin_port = cls.cin_server.server_address[1]
+        cls.cin_url = f"http://127.0.0.1:{cls.cin_port}"
+        cls.cin_thread = threading.Thread(target=cls.cin_server.serve_forever, daemon=True)
+        cls.cin_thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.cin_server.shutdown()
+        cls.cin_server.server_close()
+        cls.server.shutdown()
+        cls.server.server_close()
+        if cls._orig_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = cls._orig_home
+        if cls._orig_userprofile is None:
+            os.environ.pop("USERPROFILE", None)
+        else:
+            os.environ["USERPROFILE"] = cls._orig_userprofile
+        cls.tmpdir.cleanup()
+
+    def _req(self, path, method="GET", body=None, token="TEST_SECRET_TOKEN_19", use_header=False, base=None, extra_headers=None):
+        headers = dict(extra_headers or {})
+        url = f"{base or self.base_url}{path}"
+        if token is not None and base is None:
+            if use_header:
+                headers["X-Dash-Token"] = token
+            else:
+                sep = "&" if "?" in url else "?"
+                url = f"{url}{sep}token={token}"
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, dict(r.headers), r.read()
+
+    def test_versions(self):
+        self.assertEqual(self.dash.DASHBOARD_VERSION, "1.9")
+        self.assertEqual(self.cinema.CINEMA_VERSION, "1.9")
+        self.assertEqual(self.bot.BOT_VERSION, "1.9")
+        self.assertEqual(self.auth.AUTH_ALERT_VERSION, "1.9")
+
+    def test_deep_merge_config_and_health_score(self):
+        merged = self.dash.deep_merge_config(
+            self.dash.DEFAULT_CONFIG,
+            {"night_mode": {"start_hour": 22}, "alerts": {"battery_low_threshold": 15}},
+        )
+        self.assertEqual(merged["night_mode"]["start_hour"], 22)
+        self.assertIn("minimal_clock_screen", merged["night_mode"])
+        self.assertEqual(merged["alerts"]["cpu_temp_warn_c"], 75.0)
+
+        ok_score, ok_grade, _ = self.dash.compute_health_score(
+            {"cpu_temp": 48.0, "ram_percent": 42.0, "disk_percent": 50.0, "inet_ping": "12ms", "services": {"AGH": True}}
+        )
+        self.assertEqual((ok_score, ok_grade), (100, "OPTIMAL"))
+
+        bad_score, bad_grade, _ = self.dash.compute_health_score(
+            {"cpu_temp": 84.0, "ram_percent": 96.0, "disk_percent": 96.0, "inet_ping": "Offline", "services": {"AGH": False}}
+        )
+        self.assertLess(bad_score, 40)
+        self.assertEqual(bad_grade, "CRITICAL")
+
+    def test_remote_pwa_events_config_and_logs(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._req("/api/status", token="WRONG_TOKEN")
+        self.assertEqual(ctx.exception.code, 401)
+        ctx.exception.close()
+
+        code, _, html_b = self._req("/")
+        html_s = html_b.decode("utf-8")
+        self.assertEqual(code, 200)
+        self.assertIn("Wall Dashboard Control v1.9", html_s)
+        self.assertIn("Projector Cinema Theater (:8096)", html_s)
+
+        _, _, raw_c = self._req("/api/config", use_header=True)
+        cfg = json.loads(raw_c.decode("utf-8"))["config"]
+        self.assertEqual(cfg["phone_control"]["token"], "***REDACTED***")
+        self.assertEqual(cfg["adguard"]["password"], "***REDACTED***")
+
+        self._req("/api/events/add", method="POST", body={"title": "Movie Night", "date": "2027-02-14"})
+        _, _, ev_raw = self._req("/api/events")
+        self.assertEqual(len(json.loads(ev_raw.decode("utf-8"))["events"]), 1)
+        self._req("/api/events/delete", method="POST", body={"index": 0})
+
+        self._req("/api/alert/security", method="POST", body={"kind": "SECURITY", "message": "MOTION TEST", "priority": "urgent"})
+        _, _, logs_raw = self._req("/api/logs")
+        logs = json.loads(logs_raw.decode("utf-8"))
+        self.assertTrue(any("MOTION TEST" in a["message"] for a in logs["alerts"]))
+
+    def test_cinema_library_streaming_subtitles_and_progress(self):
+        # 1. Theater UI loads cleanly
+        code, _, html_b = self._req("/", base=self.cin_url, token=None)
+        html_s = html_b.decode("utf-8")
+        self.assertEqual(code, 200)
+        self.assertIn("VickyHome Cinema", html_s)
+        self.assertIn("Open in VLC", html_s)
+        self.assertIn("MX Player", html_s)
+
+        # 2. Library scan finds Movies, USB-Drive, and .srt subtitles
+        code, _, lib_b = self._req("/api/library?refresh=1", base=self.cin_url, token=None)
+        self.assertEqual(code, 200)
+        lib = json.loads(lib_b.decode("utf-8"))
+        self.assertEqual(lib["total"], 2)
+        self.assertEqual(len(lib["usb_movies"]), 1)
+        movie = [i for i in lib["items"] if i["ext"] == "MP4"][0]
+        self.assertEqual(movie["title"], "Interstellar 2014")
+        self.assertEqual(len(movie["subtitles"]), 1)
+
+        # 3. Byte-range streaming (206 Partial Content) & path traversal blocked (404)
+        q_movie = urllib.parse.quote(movie["rel"])
+        code, hdrs, chunk = self._req(
+            f"/stream?path={q_movie}",
+            base=self.cin_url,
+            token=None,
+            extra_headers={"Range": "bytes=10-19"},
+        )
+        self.assertEqual(code, 206)
+        self.assertEqual(chunk, b"ABCDEFGHIJ")
+        self.assertIn("bytes 10-19/360", hdrs.get("Content-Range", ""))
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx_trav:
+            self._req("/stream?path=../../etc/passwd", base=self.cin_url, token=None)
+        self.assertEqual(ctx_trav.exception.code, 404)
+        ctx_trav.exception.close()
+
+        # 4. .srt -> WebVTT on-the-fly conversion (with script tag stripped)
+        q_sub = urllib.parse.quote(movie["subtitles"][0]["rel"])
+        code, hdrs, vtt_b = self._req(f"/subtitle?path={q_sub}", base=self.cin_url, token=None)
+        vtt_s = vtt_b.decode("utf-8")
+        self.assertEqual(code, 200)
+        self.assertIn("WEBVTT", vtt_s)
+        self.assertIn("00:00:01.500 --> 00:00:04.250", vtt_s)
+        self.assertNotIn("<script>", vtt_s)
+
+        # 5. .m3u playlist & fallback SVG thumbnail
+        code, _, m3u_b = self._req(f"/playlist.m3u?path={q_movie}", base=self.cin_url, token=None)
+        self.assertEqual(code, 200)
+        self.assertIn("#EXTM3U", m3u_b.decode("utf-8"))
+
+        code, hdrs, thumb_b = self._req(f"/thumb?path={q_movie}", base=self.cin_url, token=None)
+        self.assertEqual(code, 200)
+        self.assertIn("<svg", thumb_b.decode("utf-8"))
+
+        # 6. Watch progress persistence -> Continue Watching
+        self._req(
+            "/api/progress",
+            method="POST",
+            body={"path": movie["rel"], "position": 185.0, "duration": 3600.0},
+            base=self.cin_url,
+            token=None,
+        )
+        _, _, lib2_b = self._req("/api/library", base=self.cin_url, token=None)
+        lib2 = json.loads(lib2_b.decode("utf-8"))
+        self.assertEqual(len(lib2["continue_watching"]), 1)
+        self.assertEqual(lib2["continue_watching"][0]["position"], 185.0)
+
+        self._req("/api/progress/clear", method="POST", body={"path": movie["rel"]}, base=self.cin_url, token=None)
+        _, _, lib3_b = self._req("/api/library", base=self.cin_url, token=None)
+        self.assertEqual(len(json.loads(lib3_b.decode("utf-8"))["continue_watching"]), 0)
+
+        # 7. Cinema Mode dims Wall Dashboard via real HTTP bridge
+        code, _, cm_b = self._req(
+            "/api/cinema_mode",
+            method="POST",
+            body={"enabled": True, "title": "Interstellar 2014"},
+            base=self.cin_url,
+            token=None,
+        )
+        self.assertEqual(code, 200)
+        cm = json.loads(cm_b.decode("utf-8"))
+        self.assertTrue(cm["cinema_mode"])
+        self.assertIn("wall screen dimmed", cm["status"])
+        self.assertTrue(self.dash.STATE.night_sleep_toggle_req)
+
+    def test_telegram_bot_dashboard_and_cinema_e2e(self):
+        bot_cfg = {
+            "DASH_URL": self.base_url,
+            "DASH_TOKEN": "TEST_SECRET_TOKEN_19",
+            "CINEMA_URL": self.cin_url,
+        }
+        self.assertIn("Wall Dashboard v1.9", self.bot.cmd_dash(bot_cfg))
+        self.assertIn("Health Score:", self.bot.cmd_health(bot_cfg))
+        self.assertIn("Switched to slide 3", self.bot.cmd_slide(bot_cfg, "system"))
+        self.assertIn("Theme set to OLED", self.bot.cmd_theme(bot_cfg, "oled"))
+        self.assertIn("Banner displayed", self.bot.cmd_banner(bot_cfg, "!Movie starting"))
+        self.assertIn("Brightness set to 65%", self.bot.cmd_brightness(bot_cfg, "65"))
+        self.assertIn("Timer started", self.bot.cmd_timer(bot_cfg, "5"))
+        self.assertIn("Timer canceled", self.bot.cmd_timer(bot_cfg, "cancel"))
+        self.assertIn("Night Clock ON", self.bot.cmd_night(bot_cfg, "on"))
+        self.assertIn("Projector Cinema v1.9", self.bot.cmd_cinema(bot_cfg, ""))
+        self.assertIn("Cinema Mode OFF", self.bot.cmd_cinema(bot_cfg, "off"))
+
+    def test_telegram_security_schedule_and_auth_helpers(self):
+        sched = self.bot.parse_security_schedule("23:00-06:00")
+        self.assertTrue(self.bot.is_in_schedule(23 * 60 + 30, *sched))
+        self.assertFalse(self.bot.is_in_schedule(14 * 60, *sched))
+        self.assertEqual(self.auth.classify_ip("127.0.0.1"), "Localhost")
+        self.assertEqual(self.auth.classify_ip("100.88.12.34"), "Tailscale VPN")
+        self.assertEqual(self.auth.classify_ip("192.168.1.50"), "Home LAN")
+        self.assertEqual(self.auth.classify_ip("8.8.8.8"), "EXTERNAL INTERNET")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

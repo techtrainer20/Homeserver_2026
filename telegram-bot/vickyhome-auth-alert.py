@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Lightweight real-time SSH & sudo intrusion alert monitor for vickyhome (v1.5)."""
+"""Lightweight real-time SSH & sudo intrusion alert monitor for vickyhome (v1.9)."""
 
-AUTH_ALERT_VERSION = "1.5"
+AUTH_ALERT_VERSION = "1.9"
 
 import ipaddress
 import json

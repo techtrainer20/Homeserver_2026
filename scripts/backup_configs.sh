@@ -24,6 +24,8 @@ CANDIDATES=(
     "${TARGET_HOME}/.config/autostart/dashboard.desktop"
     "/etc/vickyhome-tgbot.conf"
     "/etc/vickyhome-alerts.conf"
+    "/etc/vickyhome-cinema.conf"
+    "/var/lib/vickyhome-cinema/progress.json"
     "/etc/default/copyparty"
     "/etc/samba/smb.conf"
     "/etc/udev/rules.d/99-auto-usb-mount.rules"

@@ -1,0 +1,18 @@
+[Unit]
+Description=VickyHome Cinema - Lightweight Projector Media Server (:8096)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B -u /usr/local/bin/vickyhome-cinema.py
+Restart=on-failure
+RestartSec=5
+Nice=5
+StateDirectory=vickyhome-cinema
+CacheDirectory=vickyhome-cinema
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

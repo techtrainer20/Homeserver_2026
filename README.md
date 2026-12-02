@@ -5,12 +5,13 @@ Turn an old **1 GB RAM / 32-bit laptop** (like a Lenovo IdeaPad S10e running Deb
 - **Network-Wide Ad Blocker** (AdGuard Home DNS)
 - **Private Cloud & LAN File Server** (FileBrowser + Copyparty + Samba SMB with Recycle Bin + Safe USB Auto-Mount)
 - **Zero-Config Remote Access** (Tailscale VPN + UFW Firewall + Cockpit Admin HUD)
+- **Projector Home Cinema (`:8096`)** (Netflix-Style 10-Foot Dark Theater UI, D-Pad/Remote Navigation, Resume Watching, `.srt` Subtitles, USB Movie Shelf & VLC/MX Player Links — only ~18 MB RAM!)
 - **7-Slide Fullscreen Wall Dashboard** (Clock, Weather, System/AdGuard Stats, All-Sky ISS Dome & ISRO Launches, 10 km Auto-Popup Flight Radar, and File-Server Photo Frame)
 - **Hardened 2-Way Telegram Ops Bot** (On-demand OpenCV USB Security Camera with JPEG + 8s MP4 alerts, Daily Briefings, Overhead Flight Alerts, ISS Alerts, Gemini AI, and Real-Time SSH/`sudo` Intrusion Alerts)
 
 ---
 
-## Live Wall Dashboard Screenshots (`1024x576` — `v1.5`)
+## Live Wall Dashboard Screenshots (`1024x576` — `v1.9`)
 
 | Main Dashboard (Clock, Weather, Events & Online Photos) | System Health Slide (Health Score, Bandwidth, Services & Security) |
 | :---: | :---: |
@@ -24,17 +25,18 @@ Turn an old **1 GB RAM / 32-bit laptop** (like a Lenovo IdeaPad S10e running Deb
 | :---: |
 | ![Server Photos Slide](docs/screenshots/server-photos.png) |
 
-### What's New in `homeserver_2026` v1.5
-- **4-Tab Installable PWA Phone Remote (`:8765`):** Added `/manifest.json` + inline SVG icon for home-screen installation, constant-time token auth (`?token=`, `X-Dash-Token`, or `Authorization: Bearer`), **Events CRUD manager** (add/delete upcoming reminders live), **Alerts & Log viewer** (`~/dash.log` tail + security/network alert timeline), and a **Live Settings editor** (hot-applies & atomically persists to `~/dashboard_config.json` with secrets masked).
-- **Unified `0–100` Server Health Score & Proactive Alerts:** Live health score (`OPTIMAL` / `WARN` / `CRITICAL`) computed from CPU temp, RAM, disk, internet status, and core systemd services — shown on the System Health slide, Phone Remote, `/api/health`, and Telegram `/health`.
-- **Minimal Night Clock Screen & Real-Time Wall Alerts:** Pure-black, burn-in-shifted clock + temperature sleep overlay (`[D]`, Phone Remote, Telegram `/night`, or automatic during night hours via `night_mode.minimal_clock_screen`), plus priority-colored banners (`Info` / `Warn` / `Urgent`) and instant wall-screen flashes when the USB security camera or SSH/sudo monitor detects activity.
-- **Two-Way Wall Dashboard Control from Telegram + Scheduled Security:** New `/dash`, `/health`, `/slide`, `/theme`, `/banner`, `/brightness`, `/timer`, and `/night` commands using the existing `DASH_URL`/`DASH_TOKEN` link, plus optional `SECURITY_SCHEDULE=23:00-06:00` auto-arm/disarm in `/etc/vickyhome-tgbot.conf`.
-- **Server Ops & Low-RAM Hardening:** Added `scripts/health_watchdog.sh` + `vickyhome-watchdog.timer` (0% idle RAM self-healing check every 5 min), `scripts/backup_configs.sh` (private `0600` 7-day rotation), `scripts/update.sh` (syntax-verified safe updater with `--rollback`), deep recursive config merging, fixed a `POST /api/brightness` lock deadlock, eliminated 3-second Tk event widget rebuild churn, and added `tests/test_v15.py`.
+### What's New in `homeserver_2026` v1.9 — Projector Home Cinema (`:8096`)
+- **Netflix-Style 10-Foot Projector Theater ([cinema/vickyhome-cinema.py](cinema/vickyhome-cinema.py)):** Pure Python stdlib media server (~18 MB RAM, 0% idle CPU — built for 1 GB / 32-bit hardware where Plex/Jellyfin cannot run). Open `http://<server-ip>:8096` in your Smart / Android Projector browser instead of raw FileBrowser!
+- **Projector Remote D-Pad & Keyboard Controls:** Navigate poster cards with arrow keys (`←`/`→`/`↑`/`↓` + `Enter`), and control playback with `Space` (play/pause), `←`/`→` (`±15s`), `↑`/`↓` (volume), `F` (fullscreen), `C` (subtitles), `+` (subtitle size `S/M/L/XL`), and `Esc`/`Back`.
+- **Continue Watching + Instant Seeking:** RFC 7233 HTTP `206 Partial Content` byte-range streaming for smooth multi-GB seeking + server-side watch-position memory (`/var/lib/vickyhome-cinema/progress.json`).
+- **Auto `.srt` / `.vtt` Subtitles & MKV Hardware Escape Hatch:** Automatically finds sidecar `.srt`/`.vtt` subtitles and converts `.srt` → WebVTT on the fly; includes one-tap **Open in VLC**, **MX Player**, **`.m3u` playlist**, and **Copy URL** buttons for `.mkv`/HEVC/AC3 files that projector browsers can't decode natively.
+- **USB Drive Movie Shelf & Cinema Mode:** Plug in a USB drive and movies appear instantly under **USB Drive Movies**; toggle **Cinema Mode** (in the Cinema UI or via Telegram `/cinema on`) to dim the Lenovo S10e wall display during movie night!
 
-### Earlier Release Highlights (`v1.2`)
-- **Modern Header & Navigation:** Version pill, clickable 7-slide indicator dots, smooth 2px slide-cycle progress bar, dark pill photo captions, instant first photo load on startup, and live red `SEC ARMED` header pill whenever the USB security camera is armed.
-- **Complete Multi-Theme Engine + OLED Mode:** Full theme synchronization across all slides (`Auto`, `Day`, `Evening`, `Night`, and pure-black `OLED`), switchable via `[T]` or the Phone Remote.
-- **Live Network, Storage, Service & Security Telemetry:** Real-time RX/TX bandwidth (`KB/s` / `MB/s` from `/proc/net/dev`), 3-series `CPU • RAM • NET` sparkline, USB flash-drive telemetry, live core service health chips (`AGH`, `FB`, `CP`, `SMB`, `TS`, `BOT`), and IPv4-first DNS + HTTP retry resilience.
+### Earlier Release Highlights (`v1.5` & `v1.2`)
+- **4-Tab Installable PWA Phone Remote (`:8765`):** Added `/manifest.json`, **Projector Cinema (`:8096`)** quick-launch button, constant-time token auth, **Events CRUD manager**, **Alerts & Log viewer**, and **Live Settings editor**.
+- **Unified `0–100` Server Health Score & Proactive Alerts:** Live health score (`OPTIMAL` / `WARN` / `CRITICAL`) on System slide, Phone Remote, `/api/health`, and Telegram `/health`.
+- **Minimal Night Clock Screen & Real-Time Wall Alerts:** Pure-black, burn-in-shifted clock + temp sleep overlay (`[D]`, Phone Remote, `/night`), plus instant wall-screen flashes on security camera or SSH/sudo alerts.
+- **Two-Way Telegram Wall Control & Server Ops:** `/dash`, `/health`, `/slide`, `/theme`, `/banner`, `/brightness`, `/timer`, `/night`, `/cinema`, optional `SECURITY_SCHEDULE`, `scripts/health_watchdog.sh` + `vickyhome-watchdog.timer`, `scripts/backup_configs.sh`, and `scripts/update.sh` (with `--rollback`).
 
 ---
 
@@ -43,7 +45,8 @@ Turn an old **1 GB RAM / 32-bit laptop** (like a Lenovo IdeaPad S10e running Deb
 | Service | Port / Protocol | Purpose |
 | :--- | :---: | :--- |
 | **AdGuard Home** | `53/udp,tcp` & `:8081` (`:3000` setup) | Network-wide DNS ad & tracker blocking for every phone/TV on your Wi-Fi |
-| **FileBrowser** | `:8080` | Clean web file manager over `/home/shared` (upload wall photos to `dashboard_photos`) |
+| **Projector Cinema** | `:8096` | Netflix-style dark movie theater over `/home/shared` & USB drives (D-pad remote, Resume, `.srt` subtitles, VLC/MX links) |
+| **FileBrowser** | `:8080` | Clean web file manager over `/home/shared` (upload wall photos to `dashboard_photos` & movies to `Movies`) |
 | **Copyparty** | `:3923` | Ultra-fast drag-and-drop file upload, resumable transfers & `/shr` share links |
 | **Samba (SMB)** | `445/tcp` | Native Windows/macOS/Android LAN drive (`\\<server-ip>\shared`) with `.recycle` trash |
 | **Wall Dashboard & Remote** | X11 + `:8765` | 7-slide fullscreen Tkinter display + mobile browser control panel |
@@ -173,6 +176,7 @@ Runs as unprivileged user `vickybot` inside a strict `systemd` sandbox (`Protect
 | `/theme <auto\|day\|evening\|night\|oled>` | Switch wall display theme remotely |
 | `/banner <text\|clear>` | Show a banner on the wall display (`!text` = urgent red, `?text` = amber) |
 | `/brightness <20-100>` / `/timer <mins>` / `/night <on\|off>` | Adjust brightness, countdown timer, or minimal Night Clock screen |
+| `/cinema [on\|off]` | Projector Cinema (`:8096`) library summary & toggle Cinema Mode (dims wall screen) |
 | `/security_on` or `security` | Arm USB webcam motion & person security monitoring |
 | `/security_off` or `security off` | Disarm monitoring and close webcam immediately |
 | `/security_status` | Show armed state, cooldown, camera path & recent event log |
@@ -187,7 +191,7 @@ Runs as unprivileged user `vickybot` inside a strict `systemd` sandbox (`Protect
 
 ---
 
-## Upgrading & Automated Verification (`v1.5`)
+## Upgrading & Automated Verification (`v1.9`)
 
 - **Safe One-Command Update (preserves all secrets & configs, validates syntax before deploy):**
   ```bash
@@ -200,7 +204,7 @@ Runs as unprivileged user `vickybot` inside a strict `systemd` sandbox (`Protect
   ```
 - **Run Automated Test Suite (zero external dependencies):**
   ```bash
-  python3 tests/test_v15.py
+  python3 tests/test_v19.py
   ```
 
 ---
@@ -209,41 +213,45 @@ Runs as unprivileged user `vickybot` inside a strict `systemd` sandbox (`Protect
 
 ```text
 homeserver_2026/
-├── install.sh                             # Interactive full-stack home server installer (v1.5)
+├── install.sh                             # Interactive full-stack home server installer (v1.9)
 ├── README.md                              # Full architecture & setup guide
 ├── LICENSE                                # MIT License
 ├── requirements.txt                       # Python dependencies
+├── cinema/
+│   └── vickyhome-cinema.py                # Lightweight Netflix-style Projector Cinema server (:8096) (v1.9)
 ├── dashboard/
-│   ├── newdash25.py                       # 7-slide fullscreen wall dashboard + :8765 PWA remote (v1.5)
+│   ├── newdash25.py                       # 7-slide fullscreen wall dashboard + :8765 PWA remote (v1.9)
 │   ├── start_dashboard.sh                 # Single-instance launcher with crash-guard & log cap
 │   ├── dashboard.desktop.example          # X11 desktop autostart entry
 │   └── dashboard_config.example.json      # Sanitized dashboard configuration template
 ├── telegram-bot/
-│   ├── vickyhome-telegram-bot.py          # Hardened 2-way Telegram bot + dashboard control + OpenCV cam (v1.5)
-│   └── vickyhome-auth-alert.py            # Real-time SSH & sudo login/intrusion alert daemon (v1.5)
+│   ├── vickyhome-telegram-bot.py          # Hardened 2-way Telegram bot + dashboard/cinema control + OpenCV cam (v1.9)
+│   └── vickyhome-auth-alert.py            # Real-time SSH & sudo login/intrusion alert daemon (v1.9)
 ├── config/
+│   ├── vickyhome-cinema.conf.example      # Projector Cinema config template (v1.9)
 │   ├── vickyhome-tgbot.conf.example       # Sanitized Telegram bot config template
 │   ├── vickyhome-alerts.conf.example      # Sanitized SSH/sudo alert config template
 │   ├── copyparty.env.example              # Sanitized Copyparty credentials template
 │   └── smb.conf.example                   # Samba LAN share + Recycle Bin config template
 ├── scripts/
 │   ├── auto_usb_mount.sh                  # Safe, non-destructive USB drive auto-mount script
-│   ├── health_watchdog.sh                 # 0% idle-RAM service auto-healer & thermal/disk monitor (v1.5)
-│   ├── backup_configs.sh                  # Private 0600 config backup with 7-archive retention (v1.5)
-│   └── update.sh                          # Syntax-verified one-command updater & rollback helper (v1.5)
+│   ├── health_watchdog.sh                 # 0% idle-RAM service auto-healer & thermal/disk monitor
+│   ├── backup_configs.sh                  # Private 0600 config backup with 7-archive retention
+│   └── update.sh                          # Syntax-verified one-command updater & rollback helper
 ├── systemd/
+│   ├── vickyhome-cinema.service           # Lightweight Projector Cinema (:8096) (v1.9)
 │   ├── filebrowser.service                # FileBrowser (:8080)
 │   ├── copyparty.service                  # Copyparty (:3923)
 │   ├── vickyhome-telegram-bot.service     # Hardened Telegram bot & security cam
 │   ├── vickyhome-auth-alert.service       # Real-time SSH/sudo alert monitor
 │   ├── vickyhome-briefing.service/.timer  # Daily 7:30 AM briefing
 │   ├── vickyhome-flight-recap.service/.timer # Daily 9:00 PM flight recap
-│   └── vickyhome-watchdog.service/.timer  # 5-minute health watchdog timer (v1.5)
+│   └── vickyhome-watchdog.service/.timer  # 5-minute health watchdog timer
 ├── udev/
 │   ├── 99-auto-usb-mount.rules            # Safe USB partition auto-mount rule
 │   └── 99-usb-webcam-power.rules          # Disables broken UVC USB webcam autosuspend
 ├── tests/
-│   └── test_v15.py                        # Automated unit, BMP, HTTP & Telegram E2E test suite (v1.5)
+│   └── test_v19.py                        # Automated unit, BMP, HTTP, Cinema & Telegram E2E test suite (v1.9)
 └── docs/screenshots/                      # Privacy-blurred live dashboard screenshots
 ```
 
