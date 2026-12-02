@@ -662,7 +662,13 @@ class CinemaEngine:
         if not self.poster_fetch_enabled:
             return None, None
         base, yr = split_title_and_year(clean_title)
-        if len(_normalize_match_str(base)) < 2:
+        norm_base = _normalize_match_str(base)
+        if len(norm_base) < 2:
+            return None, None
+        # Skip obvious personal phone/camera clip names so they fall straight through to ffmpeg
+        if re.match(r"^(?:vid|img|pxl|mov|win|dji|gopr|whatsapp\s+video|screen\s*record|camera\s*video|dsc)\b", norm_base):
+            return None, None
+        if re.fullmatch(r"[\d\s]+", norm_base):
             return None, None
 
         key = self._poster_key(clean_title)
@@ -1148,12 +1154,12 @@ THEATER_HTML = r"""<!DOCTYPE html>
     renderLibrary();
   }
 
-  let posterBust = "";
+  let posterBust = "&p=2";
   function refreshPosters() {
     fetch("/api/posters/refresh", { method: "POST" })
       .then(r => r.json())
       .then(res => {
-        posterBust = "&v=" + Date.now();
+        posterBust = "&p=" + Date.now();
         showToast(res.status || "Refreshing posters...");
         loadLibrary(true);
       }).catch(() => showToast("Poster refresh failed"));
@@ -1714,6 +1720,18 @@ def main():
                 pass
 
     print(f"VickyHome Cinema v{CINEMA_VERSION} serving {engine.media_root} on http://{host}:{port}", flush=True)
+
+    def _prewarm_posters():
+        time.sleep(1.5)
+        try:
+            lib = engine.scan_library(force=True)
+            for it in lib.get("items") or []:
+                if engine.poster_fetch_enabled:
+                    engine.fetch_online_poster(it.get("title", ""))
+        except Exception:
+            pass
+
+    threading.Thread(target=_prewarm_posters, daemon=True).start()
     server.serve_forever()
 
 
