@@ -108,8 +108,37 @@ def safe_resolve_media_path(media_root, rel_path):
 
 def pretty_title(filename):
     stem = Path(filename).stem
-    s = re.sub(r"[._]+", " ", stem)
+    # Remove file-size tags like "(3.6_GB)" or "1.4_GB" BEFORE replacing dots with spaces
+    s = re.sub(r"\(?\b\d+(?:[._]\d+)?[_\s]*(?:gb|mb)\b\)?", "", stem, flags=re.I)
+    s = re.sub(r"[._]+", " ", s)
+    # Strip common site prefixes like "isaiDub io - " or "Moviesda Mobi - "
+    s = re.sub(
+        r"^(?:isai\s*dub|moviesda|tamilrockers|tamilmv|tamilyogi|kuttymovies|filmyzilla|vegamovies)"
+        r"(?:\s+(?:io|in|net|com|org|mobi|pro|cc|co|tv|me))?\s*[-:]\s*",
+        "",
+        s,
+        flags=re.I,
+    )
+    # Remove common release/quality tags
+    s = re.sub(
+        r"\b(?:original|1080p|720p|480p|2160p|4k|hd|uhd|hq|predvd|dvdrip|webrip|web-dl|webdl|bluray|brrip|hdrip|x264|x265|hevc|aac|esub|esubs)\b",
+        "",
+        s,
+        flags=re.I,
+    )
+    s = re.sub(r"\(\s*v\d+\s*\)", "", s, flags=re.I)
+    s = re.sub(r"\(\s*\)", "", s)
+    s = re.sub(r"\s*-\s*$", "", s)
     s = re.sub(r"\s+", " ", s).strip()
+    # Format trailing/embedded release year cleanly: "Sigma 2026" -> "Sigma (2026)"
+    m_yr = re.search(r"\b(19\d{2}|20\d{2})\b", s)
+    if m_yr and f"({m_yr.group(1)})" not in s:
+        yr = m_yr.group(1)
+        before = s[: m_yr.start()].strip(" -")
+        after = s[m_yr.end() :].strip(" -")
+        joined = f"{before} {after}".strip()
+        if joined:
+            s = f"{joined} ({yr})"
     return s or filename
 
 
@@ -399,7 +428,12 @@ class CinemaEngine:
                 rel = os.path.relpath(abs_p, self.media_root).replace("\\", "/")
                 parts = rel.split("/")
                 folder = parts[0] if len(parts) > 1 else "Root"
-                is_usb = (parts[0].lower() == "usb-drive") if parts else False
+                usb_real = os.path.realpath("/media/usbdrive")
+                real_abs = os.path.realpath(abs_p)
+                is_usb = (
+                    (parts and (parts[0].lower() == "usb-drive" or parts[0].lower().startswith("usb-")))
+                    or real_abs.startswith(usb_real + os.sep)
+                )
                 subs = find_subtitles_for_video(abs_p, self.media_root)
                 found.append({
                     "id": hashlib.sha1(rel.encode("utf-8")).hexdigest()[:12],

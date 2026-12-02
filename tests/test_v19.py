@@ -276,7 +276,15 @@ class TestFullStackV19(unittest.TestCase):
         self.assertEqual(lib["total"], 2)
         self.assertEqual(len(lib["usb_movies"]), 1)
         movie = [i for i in lib["items"] if i["ext"] == "MP4"][0]
-        self.assertEqual(movie["title"], "Interstellar 2014")
+        self.assertEqual(movie["title"], "Interstellar (2014)")
+        self.assertEqual(
+            self.cinema.pretty_title("isaiDub.io_-_Collision_Course_2026_Original_1080p_HD.mp4"),
+            "Collision Course (2026)",
+        )
+        self.assertEqual(
+            self.cinema.pretty_title("Moviesda.Mobi_-_Sigma_2026_Original_1080p_HD_(3.6_GB).mp4"),
+            "Sigma (2026)",
+        )
         self.assertEqual(len(movie["subtitles"]), 1)
 
         # 3. Byte-range streaming (206 Partial Content) & path traversal blocked (404)
