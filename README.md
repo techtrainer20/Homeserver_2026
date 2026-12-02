@@ -26,11 +26,13 @@ Turn an old **1 GB RAM / 32-bit laptop** (like a Lenovo IdeaPad S10e running Deb
 | ![Server Photos Slide](docs/screenshots/server-photos.png) |
 
 ### What's New in `homeserver_2026` v1.9 — Projector Home Cinema (`:8096`)
-- **Netflix-Style 10-Foot Projector Theater ([cinema/vickyhome-cinema.py](cinema/vickyhome-cinema.py)):** Pure Python stdlib media server (~18 MB RAM, 0% idle CPU — built for 1 GB / 32-bit hardware where Plex/Jellyfin cannot run). Open `http://<server-ip>:8096` in your Smart / Android Projector browser instead of raw FileBrowser!
+- **Netflix-Style 10-Foot Projector Theater ([cinema/vickyhome-cinema.py](cinema/vickyhome-cinema.py)):** Pure Python stdlib media server (~15–18 MB RAM, 0% idle CPU — built for 1 GB / 32-bit hardware where Plex/Jellyfin cannot run). Open `http://<server-ip>:8096` in your Smart / Android Projector browser instead of raw FileBrowser!
+- **Automatic Movie Posters & Cast by Title (Zero API Key):** Automatically cleans release filenames (e.g. `isaiDub.io_-_The_Odyssey_2026_1080p_HD.mp4` → `The Odyssey (2026)`), fetches & caches lightweight `360px` official HD movie posters + cast from **IMDb** / **Apple iTunes** in `/var/cache/vickyhome-cinema/posters/` (pre-warmed on startup, 2:3 vertical Netflix-style cards), while personal phone/camera clips automatically use `ffmpeg` frame thumbnails.
 - **Projector Remote D-Pad & Keyboard Controls:** Navigate poster cards with arrow keys (`←`/`→`/`↑`/`↓` + `Enter`), and control playback with `Space` (play/pause), `←`/`→` (`±15s`), `↑`/`↓` (volume), `F` (fullscreen), `C` (subtitles), `+` (subtitle size `S/M/L/XL`), and `Esc`/`Back`.
 - **Continue Watching + Instant Seeking:** RFC 7233 HTTP `206 Partial Content` byte-range streaming for smooth multi-GB seeking + server-side watch-position memory (`/var/lib/vickyhome-cinema/progress.json`).
 - **Auto `.srt` / `.vtt` Subtitles & MKV Hardware Escape Hatch:** Automatically finds sidecar `.srt`/`.vtt` subtitles and converts `.srt` → WebVTT on the fly; includes one-tap **Open in VLC**, **MX Player**, **`.m3u` playlist**, and **Copy URL** buttons for `.mkv`/HEVC/AC3 files that projector browsers can't decode natively.
-- **USB Drive Movie Shelf & Cinema Mode:** Plug in a USB drive and movies appear instantly under **USB Drive Movies**; toggle **Cinema Mode** (in the Cinema UI or via Telegram `/cinema on`) to dim the Lenovo S10e wall display during movie night!
+- **USB Drive Movie Shelf & Cinema Mode:** Plug in any USB drive (`/home/shared/USB-*` or `/media/usbdrive`) and movies appear instantly under **USB Drive Movies**; toggle **Cinema Mode** (in the Cinema UI or via Telegram `/cinema on`) to dim the Lenovo S10e wall display during movie night!
+- **Fresh Non-Repeating Wall Photos & Disk Optimizer:** Upgraded `newdash25.py` to continuously rotate fresh Bing Daily (4 markets) + Picsum photos pre-resized once on download (~45 KB each) with a no-repeat shuffle deck, plus added safe [scripts/disk_optimize.sh](scripts/disk_optimize.sh) (APT cache + systemd journal vacuum + old rotated logs).
 
 ### Earlier Release Highlights (`v1.5` & `v1.2`)
 - **4-Tab Installable PWA Phone Remote (`:8765`):** Added `/manifest.json`, **Projector Cinema (`:8096`)** quick-launch button, constant-time token auth, **Events CRUD manager**, **Alerts & Log viewer**, and **Live Settings editor**.
@@ -235,6 +237,7 @@ homeserver_2026/
 │   └── smb.conf.example                   # Samba LAN share + Recycle Bin config template
 ├── scripts/
 │   ├── auto_usb_mount.sh                  # Safe, non-destructive USB drive auto-mount script
+│   ├── disk_optimize.sh                   # Safe APT/journal/log disk optimizer (never touches media/configs)
 │   ├── health_watchdog.sh                 # 0% idle-RAM service auto-healer & thermal/disk monitor
 │   ├── backup_configs.sh                  # Private 0600 config backup with 7-archive retention
 │   └── update.sh                          # Syntax-verified one-command updater & rollback helper
