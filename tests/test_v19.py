@@ -163,6 +163,7 @@ class TestFullStackV19(unittest.TestCase):
             "CACHE_DIR": os.path.join(cls.tmpdir.name, "cinema_cache"),
             "DASH_URL": cls.base_url,
             "DASH_TOKEN": "TEST_SECRET_TOKEN_19",
+            "POSTER_FETCH_ENABLED": "0",
         }
         cls.cin_engine = cls.cinema.CinemaEngine(cin_cfg)
         cls.cin_engine.has_ffmpeg = False  # deterministic SVG fallback test
@@ -321,6 +322,34 @@ class TestFullStackV19(unittest.TestCase):
         code, hdrs, thumb_b = self._req(f"/thumb?path={q_movie}", base=self.cin_url, token=None)
         self.assertEqual(code, 200)
         self.assertIn("<svg", thumb_b.decode("utf-8"))
+
+        # 5b. Automatic poster title/year parsing, mocked online poster cache & refresh endpoint
+        self.assertEqual(self.cinema.split_title_and_year("The Odyssey (2026)"), ("The Odyssey", 2026))
+        self.assertEqual(self.cinema.split_title_and_year("Sigma (2026)"), ("Sigma", 2026))
+        orig_lookup = self.cinema._lookup_imdb_poster
+        orig_http = self.cinema._http_get_bytes
+        try:
+            self.cin_engine.poster_fetch_enabled = True
+            self.cinema._lookup_imdb_poster = lambda title, yr=None: {
+                "url": "https://example.invalid/poster.jpg",
+                "title": title,
+                "year": yr,
+                "cast": "Matthew McConaughey, Anne Hathaway",
+                "source": "imdb",
+            }
+            self.cinema._http_get_bytes = lambda url, timeout=6, max_bytes=2000000: (b"\xff\xd8\xff\xe0" + b"J" * 2048, "image/jpeg")
+            code, hdrs, poster_b = self._req(f"/thumb?path={q_movie}", base=self.cin_url, token=None)
+            self.assertEqual(code, 200)
+            self.assertTrue(poster_b.startswith(b"\xff\xd8"))
+            meta = self.cin_engine.get_cached_meta("Interstellar (2014)")
+            self.assertIn("Matthew McConaughey", meta.get("cast", ""))
+            code_r, _, ref_b = self._req("/api/posters/refresh", method="POST", base=self.cin_url, token=None)
+            self.assertEqual(code_r, 200)
+            self.assertTrue(json.loads(ref_b.decode("utf-8"))["ok"])
+        finally:
+            self.cinema._lookup_imdb_poster = orig_lookup
+            self.cinema._http_get_bytes = orig_http
+            self.cin_engine.poster_fetch_enabled = False
 
         # 6. Watch progress persistence -> Continue Watching
         self._req(

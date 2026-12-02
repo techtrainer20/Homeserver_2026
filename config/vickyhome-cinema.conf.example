@@ -6,6 +6,8 @@ MEDIA_ROOT=/home/shared
 STATE_DIR=/var/lib/vickyhome-cinema
 CACHE_DIR=/var/cache/vickyhome-cinema
 MAX_THUMBS=250
+# Automatically fetch & cache HD movie posters by title (IMDb/iTunes, zero API key; 0=offline only)
+POSTER_FETCH_ENABLED=1
 
 # Optional: link to Wall Dashboard (:8765) so Cinema Mode dims the S10e screen during movie night
 DASH_URL=http://127.0.0.1:8765

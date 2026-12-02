@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import socketserver
 import subprocess
 import sys
@@ -37,12 +38,25 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+# Prefer IPv4 for outbound HTTPS (tailscale0 advertises IPv6 while ISP IPv6 may be unreachable)
+_ORIG_GETADDRINFO = socket.getaddrinfo
+
+
+def _ipv4_first_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    res = _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
+    v4 = [r for r in res if r[0] == socket.AF_INET]
+    return v4 if v4 else res
+
+
+socket.getaddrinfo = _ipv4_first_getaddrinfo
+
 CONF_PATH = "/etc/vickyhome-cinema.conf"
 VIDEO_EXTS = {".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".ts"}
 SUB_EXTS = {".srt", ".vtt"}
 POSTER_NAMES = ("poster.jpg", "poster.png", "cover.jpg", "cover.png", "folder.jpg", "folder.png")
 STREAM_CHUNK_SIZE = 128 * 1024
 THUMB_SEM = threading.Semaphore(1)
+POSTER_NET_SEM = threading.Semaphore(2)
 PROGRESS_LOCK = threading.Lock()
 SCAN_LOCK = threading.Lock()
 
@@ -72,6 +86,7 @@ def load_conf(conf_path=CONF_PATH):
         "DASH_TOKEN": "",
         "CINEMA_AUTO_DIM": "0",
         "MAX_THUMBS": "250",
+        "POSTER_FETCH_ENABLED": "1",
     }
     if conf_path and os.path.exists(conf_path):
         try:
@@ -140,6 +155,157 @@ def pretty_title(filename):
         if joined:
             s = f"{joined} ({yr})"
     return s or filename
+
+
+def split_title_and_year(clean_title):
+    """Split 'Collision Course (2026)' into ('Collision Course', 2026)."""
+    s = (clean_title or "").strip()
+    m = re.search(r"\((\d{4})\)\s*$", s)
+    if m:
+        return s[: m.start()].strip(), int(m.group(1))
+    m2 = re.search(r"\b(19\d{2}|20\d{2})\b", s)
+    if m2:
+        yr = int(m2.group(1))
+        base = (s[: m2.start()] + " " + s[m2.end() :]).strip(" -")
+        return re.sub(r"\s+", " ", base), yr
+    return s, None
+
+
+def _http_get_bytes(url, timeout=6, max_bytes=2 * 1024 * 1024):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux i686) VickyHomeCinema/1.9",
+            "Accept": "*/*",
+            "Connection": "close",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        data = r.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            return None, ctype
+        return data, ctype
+
+
+def _normalize_match_str(s):
+    return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
+
+
+def _lookup_imdb_poster(base_title, year=None):
+    """Zero-API-key movie poster lookup via IMDb Suggestion API (strong Indian + Hollywood coverage)."""
+    queries = []
+    if year:
+        queries.append(f"{base_title} {year}")
+    queries.append(base_title)
+
+    want_norm = _normalize_match_str(base_title)
+    best = None
+    best_score = -1
+
+    for q in queries:
+        q_enc = urllib.parse.quote(q.strip())
+        if not q_enc:
+            continue
+        url = f"https://v3.sg.media-imdb.com/suggestion/x/{q_enc}.json"
+        try:
+            raw, _ = _http_get_bytes(url, timeout=5, max_bytes=512 * 1024)
+            if not raw:
+                continue
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+
+        for item in payload.get("d") or []:
+            img = (item.get("i") or {}).get("imageUrl") or ""
+            if not img:
+                continue
+            qid = (item.get("qid") or "").lower()
+            if qid and qid not in ("movie", "tvseries", "tvminiseries", "tvmovie", "short", "video"):
+                continue
+            cand_title = item.get("l") or ""
+            cand_norm = _normalize_match_str(cand_title)
+            cand_year = item.get("y")
+            score = 0
+            if cand_norm == want_norm:
+                score += 60
+            elif want_norm and (want_norm in cand_norm or cand_norm in want_norm):
+                score += 30
+            else:
+                want_words = set(want_norm.split())
+                cand_words = set(cand_norm.split())
+                overlap = len(want_words & cand_words)
+                if overlap == 0:
+                    continue
+                score += overlap * 12
+            if year and cand_year:
+                diff = abs(int(cand_year) - int(year))
+                if diff == 0:
+                    score += 40
+                elif diff == 1:
+                    score += 18
+                else:
+                    score -= 10
+            if qid == "movie":
+                score += 10
+            if score > best_score:
+                best_score = score
+                # Request lightweight 360px wide poster from Amazon CDN (fast on 1 GB RAM / 32-bit)
+                sized_url = re.sub(r"\._V1_[^/]*\.jpg$", "._V1_UX360_.jpg", img, flags=re.I)
+                best = {
+                    "url": sized_url,
+                    "title": cand_title,
+                    "year": cand_year,
+                    "cast": item.get("s") or "",
+                    "source": "imdb",
+                }
+        if best_score >= 95:
+            break
+
+    return best if best_score >= 25 else None
+
+
+def _lookup_itunes_poster(base_title, year=None):
+    """Zero-API-key fallback movie poster lookup via Apple iTunes Search API."""
+    term = f"{base_title} {year}" if year else base_title
+    q = urllib.parse.urlencode({"term": term, "media": "movie", "entity": "movie", "limit": 5})
+    url = f"https://itunes.apple.com/search?{q}"
+    try:
+        raw, _ = _http_get_bytes(url, timeout=5, max_bytes=512 * 1024)
+        if not raw:
+            return None
+        payload = json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+
+    want_norm = _normalize_match_str(base_title)
+    best = None
+    best_score = -1
+    for item in payload.get("results") or []:
+        art = item.get("artworkUrl100") or ""
+        if not art:
+            continue
+        cname = item.get("trackName") or ""
+        cnorm = _normalize_match_str(cname)
+        score = 50 if cnorm == want_norm else (25 if want_norm in cnorm else 0)
+        if score == 0:
+            continue
+        rel_date = str(item.get("releaseDate") or "")
+        cyr = int(rel_date[:4]) if len(rel_date) >= 4 and rel_date[:4].isdigit() else None
+        if year and cyr and abs(cyr - year) <= 1:
+            score += 30
+        if score > best_score:
+            best_score = score
+            hd_art = re.sub(r"100x100bb", "400x400bb", art)
+            best = {
+                "url": hd_art,
+                "title": cname,
+                "year": cyr,
+                "cast": item.get("artistName") or "",
+                "genre": item.get("primaryGenreName") or "",
+                "source": "itunes",
+            }
+    return best
 
 
 def format_size(num_bytes):
@@ -255,12 +421,14 @@ class CinemaEngine:
         self.state_dir = cfg.get("STATE_DIR", "/var/lib/vickyhome-cinema")
         self.cache_dir = cfg.get("CACHE_DIR", "/var/cache/vickyhome-cinema")
         self.thumb_dir = os.path.join(self.cache_dir, "thumbs")
+        self.poster_dir = os.path.join(self.cache_dir, "posters")
         self.progress_path = os.path.join(self.state_dir, "progress.json")
         self.max_thumbs = max(20, int(cfg.get("MAX_THUMBS", "250") or "250"))
+        self.poster_fetch_enabled = str(cfg.get("POSTER_FETCH_ENABLED", "1")).strip() != "0"
         self.has_ffmpeg = bool(shutil.which("ffmpeg"))
         self.cinema_mode_active = False
 
-        for d in (self.state_dir, self.thumb_dir):
+        for d in (self.state_dir, self.thumb_dir, self.poster_dir):
             try:
                 Path(d).mkdir(parents=True, exist_ok=True)
             except Exception:
@@ -435,10 +603,14 @@ class CinemaEngine:
                     or real_abs.startswith(usb_real + os.sep)
                 )
                 subs = find_subtitles_for_video(abs_p, self.media_root)
+                title = pretty_title(fname)
+                meta = self.get_cached_meta(title)
                 found.append({
                     "id": hashlib.sha1(rel.encode("utf-8")).hexdigest()[:12],
                     "rel": rel,
-                    "title": pretty_title(fname),
+                    "title": title,
+                    "cast": meta.get("cast", ""),
+                    "genre": meta.get("genre", ""),
                     "filename": fname,
                     "folder": folder,
                     "ext": ext.lstrip(".").upper(),
@@ -452,12 +624,128 @@ class CinemaEngine:
 
         return found
 
+    def _poster_key(self, clean_title):
+        base, yr = split_title_and_year(clean_title)
+        norm = _normalize_match_str(base)
+        raw_k = f"{norm}:{yr or ''}"
+        return hashlib.sha1(raw_k.encode("utf-8")).hexdigest()[:16]
+
+    def get_cached_meta(self, clean_title):
+        key = self._poster_key(clean_title)
+        mp = os.path.join(self.poster_dir, f"{key}.json")
+        if os.path.isfile(mp):
+            try:
+                with open(mp, "r", encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    return d
+            except Exception:
+                pass
+        return {}
+
+    def clear_poster_misses(self):
+        removed = 0
+        try:
+            for fname in os.listdir(self.poster_dir):
+                if fname.endswith(".miss"):
+                    try:
+                        os.remove(os.path.join(self.poster_dir, fname))
+                        removed += 1
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+        return removed
+
+    def fetch_online_poster(self, clean_title):
+        """Fetch and cache movie poster by title from IMDb / iTunes (zero API key)."""
+        if not self.poster_fetch_enabled:
+            return None, None
+        base, yr = split_title_and_year(clean_title)
+        if len(_normalize_match_str(base)) < 2:
+            return None, None
+
+        key = self._poster_key(clean_title)
+        jpg_path = os.path.join(self.poster_dir, f"{key}.jpg")
+        meta_path = os.path.join(self.poster_dir, f"{key}.json")
+        miss_path = os.path.join(self.poster_dir, f"{key}.miss")
+
+        if os.path.isfile(jpg_path) and os.path.getsize(jpg_path) > 1024:
+            return jpg_path, "image/jpeg"
+
+        # Respect 24h negative cache so personal/non-movie clips don't hammer the network
+        if os.path.isfile(miss_path):
+            try:
+                if (time.time() - os.path.getmtime(miss_path)) < 86400:
+                    return None, None
+            except OSError:
+                pass
+
+        if not POSTER_NET_SEM.acquire(timeout=4):
+            return None, None
+        try:
+            if os.path.isfile(jpg_path) and os.path.getsize(jpg_path) > 1024:
+                return jpg_path, "image/jpeg"
+
+            info = _lookup_imdb_poster(base, yr) or _lookup_itunes_poster(base, yr)
+            if info and info.get("url"):
+                img_bytes, ctype = _http_get_bytes(info["url"], timeout=7, max_bytes=2 * 1024 * 1024)
+                if img_bytes and len(img_bytes) > 1024 and ("image" in ctype or img_bytes[:2] in (b"\xff\xd8", b"\x89P")):
+                    Path(self.poster_dir).mkdir(parents=True, exist_ok=True)
+                    tmp_p = f"{jpg_path}.tmp.{os.getpid()}"
+                    with open(tmp_p, "wb") as f:
+                        f.write(img_bytes)
+                    os.replace(tmp_p, jpg_path)
+                    try:
+                        with open(meta_path, "w", encoding="utf-8") as mf:
+                            json.dump(
+                                {
+                                    "title": info.get("title") or base,
+                                    "year": info.get("year") or yr,
+                                    "cast": info.get("cast") or "",
+                                    "genre": info.get("genre") or "",
+                                    "source": info.get("source") or "online",
+                                },
+                                mf,
+                            )
+                    except Exception:
+                        pass
+                    if os.path.exists(miss_path):
+                        try:
+                            os.remove(miss_path)
+                        except OSError:
+                            pass
+                    # Invalidate scan cache so cast metadata appears on next refresh
+                    with SCAN_LOCK:
+                        self._scan_cache = None
+                    return jpg_path, "image/jpeg"
+
+            # Record negative miss so non-movie videos fall back instantly to ffmpeg
+            try:
+                Path(self.poster_dir).mkdir(parents=True, exist_ok=True)
+                Path(miss_path).write_text(str(int(time.time())), encoding="utf-8")
+            except Exception:
+                pass
+        except Exception:
+            pass
+        finally:
+            POSTER_NET_SEM.release()
+        return None, None
+
     def get_or_generate_thumb(self, video_abs):
+        # 1. Manual sidecar poster (poster.jpg / <movie>.jpg) always wins
         sidecar = find_sidecar_poster(video_abs)
         if sidecar and os.path.isfile(sidecar):
             ext = os.path.splitext(sidecar)[1].lower()
             return sidecar, MIME_OVERRIDES.get(ext, "image/jpeg")
 
+        # 2. Automatic online movie poster by title (cached permanently on disk)
+        clean_title = pretty_title(os.path.basename(video_abs))
+        online_p, online_ct = self.fetch_online_poster(clean_title)
+        if online_p and os.path.isfile(online_p):
+            return online_p, online_ct
+
+        # 3. Local ffmpeg video frame capture fallback (great for offline / personal videos)
         if not self.has_ffmpeg:
             return None, None
 
@@ -614,7 +902,7 @@ THEATER_HTML = r"""<!DOCTYPE html>
   section { margin-bottom: 28px; }
   .sec-title { font-size: 1.2rem; font-weight: 800; margin-bottom: 12px; display: flex; align-items: center; gap: 10px; color: #E2E8F0; }
   .sec-badge { font-size: 0.78rem; color: var(--cyan); background: #0C1F38; border-radius: 999px; padding: 2px 10px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 18px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 18px; }
   .card {
     background: var(--card); border: 3px solid transparent; border-radius: 14px; overflow: hidden;
     cursor: pointer; transition: transform 0.15s, border-color 0.15s, box-shadow 0.15s; position: relative;
@@ -622,10 +910,11 @@ THEATER_HTML = r"""<!DOCTYPE html>
   }
   .card:hover, .card:focus {
     outline: none; transform: scale(1.045); border-color: var(--cyan);
-    box-shadow: 0 12px 32px rgba(56, 189, 248, 0.25); z-index: 4;
+    box-shadow: 0 12px 32px rgba(56, 189, 248, 0.28); z-index: 4;
   }
-  .thumb-wrap { position: relative; width: 100%; aspect-ratio: 16/9; background: #090D16; overflow: hidden; }
-  .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .thumb-wrap { position: relative; width: 100%; aspect-ratio: 2/3; background: #090D16; overflow: hidden; }
+  .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; object-position: center top; display: block; }
+  .card-cast { font-size: 0.76rem; color: #7DD3FC; margin-bottom: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .tag-row { position: absolute; top: 8px; left: 8px; right: 8px; display: flex; justify-content: space-between; gap: 6px; pointer-events: none; }
   .tag { background: rgba(5, 7, 11, 0.86); border: 1px solid #334155; color: #E2E8F0; font-size: 0.72rem; font-weight: 800; padding: 2px 7px; border-radius: 6px; }
   .tag-sub { color: #34D399; border-color: #065F46; }
@@ -697,6 +986,7 @@ THEATER_HTML = r"""<!DOCTYPE html>
     <div class="toolbar">
       <input type="text" id="searchBox" class="search-in" placeholder="Search movies & shows..." oninput="renderLibrary()" />
       <button id="btnCinemaMode" class="btn" onclick="toggleCinemaMode()">Cinema Mode: OFF</button>
+      <button class="btn" onclick="refreshPosters()">Posters</button>
       <button class="btn" onclick="loadLibrary(true)">Refresh</button>
       <a class="btn" id="lnkFiles" style="text-decoration:none;" target="_blank">FileBrowser</a>
     </div>
@@ -858,16 +1148,27 @@ THEATER_HTML = r"""<!DOCTYPE html>
     renderLibrary();
   }
 
+  let posterBust = "";
+  function refreshPosters() {
+    fetch("/api/posters/refresh", { method: "POST" })
+      .then(r => r.json())
+      .then(res => {
+        posterBust = "&v=" + Date.now();
+        showToast(res.status || "Refreshing posters...");
+        loadLibrary(true);
+      }).catch(() => showToast("Poster refresh failed"));
+  }
   function cardHtml(it) {
-    const thumb = "/thumb?path=" + encodeURIComponent(it.rel);
+    const thumb = "/thumb?path=" + encodeURIComponent(it.rel) + posterBust;
     const subTag = (it.subtitles && it.subtitles.length) ? '<span class="tag tag-sub">CC ' + it.subtitles.length + '</span>' : '';
     const extCls = it.browser_friendly ? '' : ' tag-mkv';
     const prog = it.percent > 0 ? '<div class="prog-track"><div class="prog-fill" style="width:' + it.percent + '%"></div></div>' : '';
     const resTxt = it.position >= 15 && !it.watched ? ('Resume ' + fmtTime(it.position)) : (it.watched ? 'Watched' : it.size_str);
+    const castHtml = it.cast ? '<div class="card-cast">' + esc(it.cast) + '</div>' : '';
     return '<button class="card" data-rel="' + esc(it.rel) + '" onclick="openItemByRel(this.dataset.rel)">' +
       '<div class="thumb-wrap"><img loading="lazy" src="' + thumb + '" alt="" />' +
       '<div class="tag-row"><span class="tag' + extCls + '">' + esc(it.ext) + '</span>' + subTag + '</div>' + prog + '</div>' +
-      '<div class="card-body"><div class="card-title">' + esc(it.title) + '</div>' +
+      '<div class="card-body"><div class="card-title">' + esc(it.title) + '</div>' + castHtml +
       '<div class="card-meta"><span>' + esc(it.folder) + '</span><span>' + esc(resTxt) + '</span></div></div></button>';
   }
 
@@ -926,7 +1227,8 @@ THEATER_HTML = r"""<!DOCTYPE html>
     const fullUrl = window.location.origin + streamPath;
 
     document.getElementById("pTitle").textContent = it.title;
-    document.getElementById("pMeta").textContent = it.folder + "  •  " + it.ext + "  •  " + it.size_str;
+    const castPart = it.cast ? ("  •  " + it.cast) : "";
+    document.getElementById("pMeta").textContent = it.folder + "  •  " + it.ext + "  •  " + it.size_str + castPart;
     document.getElementById("btnM3u").href = "/playlist.m3u?path=" + encodeURIComponent(it.rel);
 
     // Android Projector / TV hardware player deep-links (zero server CPU transcoding!)
@@ -1378,6 +1680,13 @@ def make_cinema_handler(engine):
                 want = bool(data.get("enabled", not engine.cinema_mode_active))
                 _, msg = engine.toggle_cinema_mode(want, data.get("title", ""))
                 self._send_json({"cinema_mode": engine.cinema_mode_active, "status": msg})
+                return
+
+            if parsed.path == "/api/posters/refresh":
+                cleared = engine.clear_poster_misses()
+                with SCAN_LOCK:
+                    engine._scan_cache = None
+                self._send_json({"ok": True, "cleared": cleared, "status": f"Poster cache refreshed ({cleared} retries queued)"})
                 return
 
             self._send_json({"error": "Unknown endpoint"}, status=404)
