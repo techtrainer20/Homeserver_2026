@@ -286,6 +286,10 @@ class TestFullStackV19(unittest.TestCase):
             self.cinema.pretty_title("Moviesda.Mobi_-_Sigma_2026_Original_1080p_HD_(3.6_GB).mp4"),
             "Sigma (2026)",
         )
+        self.assertEqual(
+            self.cinema.pretty_title("isaiDub.io_-_The_Raid_2026_Original_1080p_HD_1.5_GB_.mp4"),
+            "The Raid (2026)",
+        )
         self.assertEqual(len(movie["subtitles"]), 1)
 
         # 3. Byte-range streaming (206 Partial Content) & path traversal blocked (404)

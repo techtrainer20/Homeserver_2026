@@ -123,8 +123,8 @@ def safe_resolve_media_path(media_root, rel_path):
 
 def pretty_title(filename):
     stem = Path(filename).stem
-    # Remove file-size tags like "(3.6_GB)" or "1.4_GB" BEFORE replacing dots with spaces
-    s = re.sub(r"\(?\b\d+(?:[._]\d+)?[_\s]*(?:gb|mb)\b\)?", "", stem, flags=re.I)
+    # Remove file-size tags like "(3.6_GB)" or "_1.5_GB_" BEFORE replacing dots with spaces
+    s = re.sub(r"\(?(?<![a-z0-9])\d+(?:[._]\d+)?[_\s]*(?:gb|mb)(?![a-z0-9])\)?", "", stem, flags=re.I)
     s = re.sub(r"[._]+", " ", s)
     # Strip common site prefixes like "isaiDub io - " or "Moviesda Mobi - "
     s = re.sub(
