@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Hardened, read-only 2-way Telegram monitoring bot for vickyhome."""
+"""Hardened, read-only 2-way Telegram monitoring & dashboard control bot for vickyhome (v1.5)."""
+
+BOT_VERSION = "1.5"
 
 import base64
 from collections import Counter, deque
@@ -85,6 +87,14 @@ MONITORED_SERVICES = [
 
 BOT_COMMANDS = [
     {"command": "ai", "description": "Ask Gemini AI (or just send plain text)"},
+    {"command": "dash", "description": "Wall dashboard status & health score"},
+    {"command": "slide", "description": "Switch wall slide (1-7, name, next, pause)"},
+    {"command": "theme", "description": "Set wall theme (auto/day/evening/night/oled)"},
+    {"command": "banner", "description": "Show banner on wall display (/banner clear)"},
+    {"command": "brightness", "description": "Set wall brightness (20-100)"},
+    {"command": "timer", "description": "Wall countdown timer (/timer 10 or cancel)"},
+    {"command": "night", "description": "Toggle minimal Night Clock screen (on/off)"},
+    {"command": "health", "description": "Server 0-100 health score & warnings"},
     {"command": "security_on", "description": "Arm USB webcam motion & person security"},
     {"command": "security_off", "description": "Disarm USB webcam security monitoring"},
     {"command": "security_status", "description": "Check security camera status & recent log"},
@@ -1055,6 +1065,11 @@ class SecurityMonitor:
                         annotated = _stamp_security_frame(frame, banner, bar_color=(153, 27, 27), boxes=draw_boxes)
                         ok_jpg, jpg_buf = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 85])
                         snap_caption = f"SECURITY ALERT: {banner}\nTime: {ts_disp}\nCamera: USB HD Webcam"
+                        threading.Thread(
+                            target=push_dash_security_alert,
+                            args=(cfg, f"{banner} ({ts_disp[-11:]})", "SECURITY", "urgent", 90),
+                            daemon=True,
+                        ).start()
                         if ok_jpg:
                             threading.Thread(
                                 target=self._safe_send,
@@ -1105,13 +1120,22 @@ SECURITY_MONITOR = SecurityMonitor()
 
 def cmd_help(_cfg):
     return (
-        "vickyhome Telegram Bot (Monitoring + Security)\n\n"
+        f"vickyhome Telegram Bot v{BOT_VERSION} (Monitoring + Security + Wall Remote)\n\n"
+        "Wall Dashboard Control:\n"
+        "/dash - Wall display status & live health score\n"
+        "/slide <1-7|name|next|prev|pause> - Switch or pause wall slides\n"
+        "/theme <auto|day|evening|night|oled> - Change display theme\n"
+        "/banner <text|clear> - Show banner (!prefix = urgent red)\n"
+        "/brightness <20-100> - Adjust wall screen brightness\n"
+        "/timer <mins|cancel> - Start/cancel wall countdown timer\n"
+        "/night <on|off|toggle> - Minimal Night Clock screen\n\n"
         "Security Camera (External USB HD Webcam):\n"
         "/security_on (or send 'security') - Arm motion & person detection\n"
         "/security_off - Disarm monitoring & turn camera off\n"
         "/security_status - Check armed status, cooldown & event log\n"
         "/snapshot - Capture instant photo from security webcam\n\n"
         "System, Sky & Photos:\n"
+        "/health - Unified 0-100 server health score & active warnings\n"
         "/snap - Capture live photo from built-in camera\n"
         "/ai <question> - Ask Gemini AI (or send plain text)\n"
         "/clear - Clear short-term AI chat memory\n"
@@ -1128,6 +1152,244 @@ def cmd_help(_cfg):
         "/adguard - AdGuard Home DNS & block stats\n"
         "/help - Show this command list"
     )
+
+
+SLIDE_ALIASES = {
+    "1": 0, "main": 0, "home": 0, "clock": 0,
+    "2": 1, "weather": 1, "forecast": 1,
+    "3": 2, "system": 2, "sys": 2, "health": 2,
+    "4": 3, "money": 3, "quotes": 3, "fx": 3,
+    "5": 4, "sky": 4, "iss": 4, "space": 4, "dome": 4,
+    "6": 5, "flight": 5, "flights": 5, "radar": 5,
+    "7": 6, "photos": 6, "photo": 6, "gallery": 6,
+}
+
+
+def dash_api(cfg, path, method="GET", payload=None, timeout=4):
+    dash_url = cfg.get("DASH_URL", "http://127.0.0.1:8765").rstrip("/")
+    dash_tok = cfg.get("DASH_TOKEN", "")
+    if not dash_url or not dash_tok:
+        return None, "DASH_URL or DASH_TOKEN not configured in /etc/vickyhome-tgbot.conf"
+    q = urllib.parse.urlencode({"token": dash_tok})
+    sep = "&" if "?" in path else "?"
+    url = f"{dash_url}{path}{sep}{q}"
+    headers = {"X-Dash-Token": dash_tok, "Connection": "close"}
+    body = None
+    if method.upper() == "POST":
+        body = json.dumps(payload or {}).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8")), None
+    except urllib.error.HTTPError as e:
+        return None, f"Dashboard HTTP {e.code}"
+    except Exception as e:
+        return None, f"Dashboard unreachable ({e})"
+
+
+def push_dash_security_alert(cfg, message, kind="SECURITY", priority="urgent", duration=90):
+    dash_api(
+        cfg,
+        "/api/alert/security",
+        method="POST",
+        payload={"message": message, "kind": kind, "priority": priority, "duration": duration},
+        timeout=3,
+    )
+
+
+def cmd_dash(cfg):
+    data, err = dash_api(cfg, "/api/status", method="GET")
+    if err:
+        return f"Wall Dashboard offline: {err}"
+    sys_d = data.get("system") or {}
+    w_d = data.get("weather") or {}
+    bri = int(round(float(data.get("brightness", 1.0)) * 100))
+    tmr = data.get("timer_remaining")
+    tmr_line = f"\nTimer: {tmr // 60:02d}:{tmr % 60:02d}" if tmr is not None else ""
+    sleep_tag = " [NIGHT CLOCK]" if data.get("night_sleep") else ""
+    pause_tag = " [PAUSED]" if data.get("rotation_paused") else ""
+    return (
+        f"Wall Dashboard v{data.get('version', '?')}\n"
+        f"Health: {data.get('health_score', '--')}/100 ({data.get('health_grade', '--')})\n"
+        f"Slide: {data.get('active_page_name', '--')}{pause_tag}{sleep_tag}\n"
+        f"Theme: {str(data.get('theme', 'auto')).upper()} | Brightness: {bri}%\n"
+        f"Weather: {w_d.get('temp', '--')} ({w_d.get('cond', '--')})\n"
+        f"System: CPU {sys_d.get('cpu_percent', '--')}% ({sys_d.get('cpu_temp', '--')}C) | "
+        f"RAM {sys_d.get('ram_percent', '--')}% | Disk {sys_d.get('disk_free_gb', '--')} GB free"
+        f"{tmr_line}"
+    )
+
+
+def cmd_health(cfg):
+    data, err = dash_api(cfg, "/api/health", method="GET")
+    if not err and isinstance(data, dict):
+        issues = data.get("issues") or []
+        svcs = data.get("services") or {}
+        down = [k for k, ok in svcs.items() if not ok]
+        lines = [
+            f"vickyhome Health Score: {data.get('score', '--')}/100 ({data.get('grade', '--')})",
+            f"CPU: {data.get('cpu_percent', '--')}% ({data.get('cpu_temp', '--')}C) | RAM: {data.get('ram_percent', '--')}% | Disk: {data.get('disk_percent', '--')}%",
+            f"Internet: {data.get('inet_ping', '--')} | Uptime: {data.get('uptime_str', '--')}",
+            f"Security Cam: {'ARMED' if data.get('security_armed') else 'Standby'}",
+        ]
+        if issues:
+            lines.append("Warnings: " + "; ".join(issues))
+        else:
+            lines.append("Warnings: None (all systems healthy)")
+        if down:
+            lines.append("Down services: " + ", ".join(down))
+        return "\n".join(lines)
+
+    # Local fallback if dashboard is closed
+    uptime_s, load_s = read_uptime_load()
+    temps = read_temps()
+    mem = read_memory()
+    down = [lbl for lbl, unit in MONITORED_SERVICES if service_state(unit) != "active"]
+    lines = [
+        "vickyhome Health (local fallback — dashboard offline)",
+        f"Uptime: {uptime_s} | Load: {load_s}",
+        f"RAM: {mem.get('used_mb', '?')}/{mem.get('total_mb', '?')} MB ({mem.get('pct', '?')}%)",
+    ]
+    if temps:
+        lines.append(f"Temp: {temps[0][0]} = {temps[0][1]:.1f}C")
+    lines.append("Down services: " + (", ".join(down) if down else "None"))
+    return "\n".join(lines)
+
+
+def cmd_slide(cfg, arg):
+    tok = (arg or "").strip().lower()
+    if not tok:
+        return "Usage: /slide <1-7 | main | weather | system | money | sky | flight | photos | next | prev | pause>"
+    if tok in ("next", "prev", "previous"):
+        delta = 1 if tok == "next" else -1
+        res, err = dash_api(cfg, "/api/page/step", method="POST", payload={"delta": delta})
+        return f"Dashboard error: {err}" if err else res.get("status", "Updated slide")
+    if tok in ("pause", "resume", "toggle"):
+        res, err = dash_api(cfg, "/api/rotate/toggle", method="POST", payload={})
+        return f"Dashboard error: {err}" if err else res.get("status", "Toggled rotation")
+    if tok in SLIDE_ALIASES:
+        res, err = dash_api(cfg, "/api/page", method="POST", payload={"page": SLIDE_ALIASES[tok]})
+        return f"Dashboard error: {err}" if err else res.get("status", "Switched slide")
+    return "Unknown slide. Use 1-7, main, weather, system, money, sky, flight, photos, next, prev, or pause."
+
+
+def cmd_theme(cfg, arg):
+    th = (arg or "").strip().lower()
+    if th not in ("auto", "day", "evening", "night", "oled"):
+        return "Usage: /theme <auto | day | evening | night | oled>"
+    res, err = dash_api(cfg, "/api/theme", method="POST", payload={"theme": th})
+    return f"Dashboard error: {err}" if err else res.get("status", f"Theme set to {th}")
+
+
+def cmd_banner(cfg, arg):
+    txt = (arg or "").strip()
+    if not txt:
+        return "Usage: /banner <message>  (prefix with ! for urgent red, or /banner clear)"
+    if txt.lower() in ("clear", "off", "none"):
+        res, err = dash_api(cfg, "/api/message/clear", method="POST", payload={})
+        return f"Dashboard error: {err}" if err else res.get("status", "Banner cleared")
+    prio = "info"
+    if txt.startswith("!"):
+        prio = "urgent"
+        txt = txt[1:].strip()
+    elif txt.startswith("?"):
+        prio = "warn"
+        txt = txt[1:].strip()
+    res, err = dash_api(cfg, "/api/message", method="POST", payload={"text": txt[:160], "duration": 180, "priority": prio})
+    return f"Dashboard error: {err}" if err else res.get("status", "Banner displayed")
+
+
+def cmd_brightness(cfg, arg):
+    raw = (arg or "").strip().rstrip("%")
+    try:
+        pct = int(raw)
+    except ValueError:
+        return "Usage: /brightness <20-100>"
+    pct = max(20, min(100, pct))
+    res, err = dash_api(cfg, "/api/brightness", method="POST", payload={"level": round(pct / 100.0, 2)})
+    return f"Dashboard error: {err}" if err else res.get("status", f"Brightness set to {pct}%")
+
+
+def cmd_timer(cfg, arg):
+    raw = (arg or "").strip().lower()
+    if not raw:
+        return "Usage: /timer <minutes>  (e.g. /timer 10) or /timer cancel"
+    if raw in ("cancel", "stop", "off", "clear"):
+        res, err = dash_api(cfg, "/api/timer/cancel", method="POST", payload={})
+        return f"Dashboard error: {err}" if err else res.get("status", "Timer canceled")
+    try:
+        mins = float(raw.rstrip("m"))
+        secs = max(5, min(10800, int(round(mins * 60))))
+    except ValueError:
+        return "Usage: /timer <minutes> or /timer cancel"
+    res, err = dash_api(cfg, "/api/timer", method="POST", payload={"seconds": secs})
+    return f"Dashboard error: {err}" if err else res.get("status", "Timer started")
+
+
+def cmd_night(cfg, arg):
+    raw = (arg or "").strip().lower()
+    if raw in ("on", "sleep", "1", "true"):
+        payload = {"enabled": True}
+    elif raw in ("off", "wake", "0", "false"):
+        payload = {"enabled": False}
+    else:
+        payload = {}
+    res, err = dash_api(cfg, "/api/night_sleep", method="POST", payload=payload)
+    return f"Dashboard error: {err}" if err else res.get("status", "Night clock updated")
+
+
+def parse_security_schedule(spec):
+    """Parse 'HH:MM-HH:MM' into ((sh, sm), (eh, em)) or return None if disabled/invalid."""
+    s = (spec or "").strip()
+    if not s or "-" not in s:
+        return None
+    parts = s.split("-", 1)
+    try:
+        sh, sm = [int(x) for x in parts[0].strip().split(":", 1)]
+        eh, em = [int(x) for x in parts[1].strip().split(":", 1)]
+        if 0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59:
+            return (sh * 60 + sm, eh * 60 + em)
+    except Exception:
+        pass
+    return None
+
+
+def is_in_schedule(now_minutes, start_minutes, end_minutes):
+    if start_minutes == end_minutes:
+        return False
+    if start_minutes < end_minutes:
+        return start_minutes <= now_minutes < end_minutes
+    return now_minutes >= start_minutes or now_minutes < end_minutes
+
+
+def security_schedule_worker(cfg, token, chat_id):
+    sched = parse_security_schedule(cfg.get("SECURITY_SCHEDULE", ""))
+    if not sched:
+        return
+    start_m, end_m = sched
+    prev_in = None
+    while True:
+        try:
+            now = datetime.datetime.now()
+            cur_m = now.hour * 60 + now.minute
+            in_win = is_in_schedule(cur_m, start_m, end_m)
+            if prev_in is None:
+                prev_in = in_win
+            elif in_win and not prev_in:
+                prev_in = True
+                if not SECURITY_MONITOR.is_armed():
+                    ok, msg = SECURITY_MONITOR.arm(cfg, token, chat_id)
+                    if ok:
+                        send_message(token, chat_id, f"[Scheduled Security] Auto-armed ({cfg.get('SECURITY_SCHEDULE')}).\n{msg}")
+            elif not in_win and prev_in:
+                prev_in = False
+                if SECURITY_MONITOR.is_armed():
+                    msg = SECURITY_MONITOR.disarm()
+                    send_message(token, chat_id, f"[Scheduled Security] Auto-disarmed.\n{msg}")
+        except Exception as e:
+            _log_throttled("sec_sched", f"[security schedule error] {e}", min_interval=300)
+        time.sleep(60)
 
 
 def cmd_temp(_cfg):
@@ -2379,6 +2641,8 @@ def cmd_security_status(cfg):
 COMMANDS = {
     "/start": cmd_help,
     "/help": cmd_help,
+    "/dash": cmd_dash,
+    "/health": cmd_health,
     "/security_status": cmd_security_status,
     "/flights": cmd_flights,
     "/recap": cmd_flight_recap,
@@ -2557,6 +2821,18 @@ def handle_message(cfg, token, owner_chat_id, msg):
     elif head == "/clear":
         AI_HISTORY.clear()
         reply = "AI conversation memory cleared."
+    elif head == "/slide":
+        reply = cmd_slide(cfg, rest)
+    elif head == "/theme":
+        reply = cmd_theme(cfg, rest)
+    elif head == "/banner":
+        reply = cmd_banner(cfg, rest)
+    elif head == "/brightness":
+        reply = cmd_brightness(cfg, rest)
+    elif head == "/timer":
+        reply = cmd_timer(cfg, rest)
+    elif head == "/night":
+        reply = cmd_night(cfg, rest)
     elif head == "/ai":
         if not rest:
             reply = "Usage: /ai <your question>\nTip: you can also send normal text without / to ask AI!"
@@ -2632,6 +2908,12 @@ def main():
 
     threading.Thread(
         target=space_alert_worker,
+        args=(cfg, token, chat_id),
+        daemon=True,
+    ).start()
+
+    threading.Thread(
+        target=security_schedule_worker,
         args=(cfg, token, chat_id),
         daemon=True,
     ).start()

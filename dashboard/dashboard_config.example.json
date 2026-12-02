@@ -23,7 +23,8 @@
     "end_hour": 6,
     "brightness_day": 1.0,
     "brightness_evening": 0.85,
-    "brightness_night": 0.5
+    "brightness_night": 0.5,
+    "minimal_clock_screen": false
   },
   "phone_control": {
     "enabled": true,
@@ -66,7 +67,10 @@
     "rain_alert_hours": 2,
     "heat_index_threshold_c": 38.0,
     "aqi_poor_threshold": 100,
-    "battery_low_threshold": 20
+    "battery_low_threshold": 20,
+    "cpu_temp_warn_c": 75.0,
+    "ram_warn_percent": 88.0,
+    "disk_warn_percent": 90.0
   },
   "iot_energy": {
     "enabled": false,

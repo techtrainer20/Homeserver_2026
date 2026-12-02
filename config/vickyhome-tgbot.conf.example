@@ -11,13 +11,16 @@ ADGUARD_PASS=YOUR_ADGUARD_PASSWORD
 GEMINI_API_KEY=YOUR_GEMINI_API_KEY
 GEMINI_MODEL=gemini-2.5-flash
 
-# Local wall dashboard API (for flight cache sharing)
+# Local wall dashboard API (for flight cache sharing & v1.5 remote commands)
 DASH_URL=http://127.0.0.1:8765
 DASH_TOKEN=CHANGE_ME_TOKEN
 
 # Background alert toggles (1=enabled, 0=disabled)
 FLIGHT_ALERTS=1
 SPACE_ALERTS=1
+
+# Optional v1.5 scheduled auto-arm/disarm window for USB security webcam (24h HH:MM-HH:MM, blank=disabled)
+# SECURITY_SCHEDULE=23:00-06:00
 
 # Optional webcam overrides (persistent /dev/v4l/by-id symlinks recommended)
 # SECURITY_DEVICE=/dev/v4l/by-id/usb-Generic_HD_camera-video-index0

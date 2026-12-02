@@ -1,0 +1,9 @@
+[Unit]
+Description=vickyhome v1.5 Health Watchdog & Safe Service Auto-Healer
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/health_watchdog.sh
+Nice=15
+IOSchedulingClass=idle

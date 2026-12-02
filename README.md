@@ -10,11 +10,11 @@ Turn an old **1 GB RAM / 32-bit laptop** (like a Lenovo IdeaPad S10e running Deb
 
 ---
 
-## Live Wall Dashboard Screenshots (`1024x576` — `v1.2`)
+## Live Wall Dashboard Screenshots (`1024x576` — `v1.5`)
 
-| Main Dashboard (Clock, Weather, Events & Online Photos) | Upgraded System Health v1.2 (Bandwidth, Services & Security) |
+| Main Dashboard (Clock, Weather, Events & Online Photos) | System Health Slide (Health Score, Bandwidth, Services & Security) |
 | :---: | :---: |
-| ![Main Slide](docs/screenshots/main-slide.png) | ![System Health v1.2](docs/screenshots/system-v12.png) |
+| ![Main Slide](docs/screenshots/main-slide.png) | ![System Health](docs/screenshots/system-v12.png) |
 
 | Full-Screen All-Sky ISS Dome & ISRO Manifest | Full-Screen 10 km Local Flight Radar (Auto-Popup) |
 | :---: | :---: |
@@ -24,12 +24,17 @@ Turn an old **1 GB RAM / 32-bit laptop** (like a Lenovo IdeaPad S10e running Deb
 | :---: |
 | ![Server Photos Slide](docs/screenshots/server-photos.png) |
 
-### What's New in `newdash` v1.2
-- **Modern Header & Navigation:** `v1.2` version pill, clickable 7-slide indicator dots, smooth 2px slide-cycle progress bar, dark pill photo captions, instant first photo load on startup, and live red `SEC ARMED` header pill whenever the USB security camera is armed.
+### What's New in `homeserver_2026` v1.5
+- **4-Tab Installable PWA Phone Remote (`:8765`):** Added `/manifest.json` + inline SVG icon for home-screen installation, constant-time token auth (`?token=`, `X-Dash-Token`, or `Authorization: Bearer`), **Events CRUD manager** (add/delete upcoming reminders live), **Alerts & Log viewer** (`~/dash.log` tail + security/network alert timeline), and a **Live Settings editor** (hot-applies & atomically persists to `~/dashboard_config.json` with secrets masked).
+- **Unified `0–100` Server Health Score & Proactive Alerts:** Live health score (`OPTIMAL` / `WARN` / `CRITICAL`) computed from CPU temp, RAM, disk, internet status, and core systemd services — shown on the System Health slide, Phone Remote, `/api/health`, and Telegram `/health`.
+- **Minimal Night Clock Screen & Real-Time Wall Alerts:** Pure-black, burn-in-shifted clock + temperature sleep overlay (`[D]`, Phone Remote, Telegram `/night`, or automatic during night hours via `night_mode.minimal_clock_screen`), plus priority-colored banners (`Info` / `Warn` / `Urgent`) and instant wall-screen flashes when the USB security camera or SSH/sudo monitor detects activity.
+- **Two-Way Wall Dashboard Control from Telegram + Scheduled Security:** New `/dash`, `/health`, `/slide`, `/theme`, `/banner`, `/brightness`, `/timer`, and `/night` commands using the existing `DASH_URL`/`DASH_TOKEN` link, plus optional `SECURITY_SCHEDULE=23:00-06:00` auto-arm/disarm in `/etc/vickyhome-tgbot.conf`.
+- **Server Ops & Low-RAM Hardening:** Added `scripts/health_watchdog.sh` + `vickyhome-watchdog.timer` (0% idle RAM self-healing check every 5 min), `scripts/backup_configs.sh` (private `0600` 7-day rotation), `scripts/update.sh` (syntax-verified safe updater with `--rollback`), deep recursive config merging, fixed a `POST /api/brightness` lock deadlock, eliminated 3-second Tk event widget rebuild churn, and added `tests/test_v15.py`.
+
+### Earlier Release Highlights (`v1.2`)
+- **Modern Header & Navigation:** Version pill, clickable 7-slide indicator dots, smooth 2px slide-cycle progress bar, dark pill photo captions, instant first photo load on startup, and live red `SEC ARMED` header pill whenever the USB security camera is armed.
 - **Complete Multi-Theme Engine + OLED Mode:** Full theme synchronization across all slides (`Auto`, `Day`, `Evening`, `Night`, and pure-black `OLED`), switchable via `[T]` or the Phone Remote.
-- **Live Network, Storage, Service & Security Telemetry (System Slide):** Real-time RX/TX bandwidth (`KB/s` / `MB/s` from `/proc/net/dev`), 3-series `CPU • RAM • NET` sparkline with axis guides, USB flash-drive mount & free-space telemetry, live core service health chips (`AGH`, `FB`, `CP`, `SMB`, `TS`, `BOT`), and live Security Camera armed state + event counter.
-- **Redesigned Offline-First Phone Remote (`:8765`):** Live 5-second telemetry dashboard (`/api/status`), brightness slider (`20%`–`100%`), instant theme switcher, custom banner duration & clear button, custom countdown timer, quick links to FileBrowser/Copyparty/AdGuard/Cockpit, and toast feedback.
-- **Network Resilience Hardening:** IPv4-first DNS resolution across dashboard, Telegram bot, and SSH/sudo auth monitor; pooled HTTP retries with timeouts (including RSS feeds); multi-threaded Phone Remote server; exponential backoff; and multi-attempt Telegram alert/media delivery.
+- **Live Network, Storage, Service & Security Telemetry:** Real-time RX/TX bandwidth (`KB/s` / `MB/s` from `/proc/net/dev`), 3-series `CPU • RAM • NET` sparkline, USB flash-drive telemetry, live core service health chips (`AGH`, `FB`, `CP`, `SMB`, `TS`, `BOT`), and IPv4-first DNS + HTTP retry resilience.
 
 ---
 
@@ -163,6 +168,11 @@ Runs as unprivileged user `vickybot` inside a strict `systemd` sandbox (`Protect
 
 | Telegram Command | Action |
 | :--- | :--- |
+| `/dash` / `/health` | Live wall dashboard status & unified `0–100` server health score |
+| `/slide <1-7\|name\|next\|pause>` | Switch wall display slides or pause/resume auto-rotation remotely |
+| `/theme <auto\|day\|evening\|night\|oled>` | Switch wall display theme remotely |
+| `/banner <text\|clear>` | Show a banner on the wall display (`!text` = urgent red, `?text` = amber) |
+| `/brightness <20-100>` / `/timer <mins>` / `/night <on\|off>` | Adjust brightness, countdown timer, or minimal Night Clock screen |
 | `/security_on` or `security` | Arm USB webcam motion & person security monitoring |
 | `/security_off` or `security off` | Disarm monitoring and close webcam immediately |
 | `/security_status` | Show armed state, cooldown, camera path & recent event log |
@@ -173,7 +183,25 @@ Runs as unprivileged user `vickybot` inside a strict `systemd` sandbox (`Protect
 | `/status`, `/temp`, `/ram`, `/disk`, `/top`, `/services`, `/adguard` | Live server diagnostics & AdGuard stats |
 | `/ai <question>` or plain text | Gemini AI assistant (`/clear` resets chat memory) |
 
-**Dashboard Keyboard Shortcuts:** `[<-/->]` Switch slide · `[Space]` Pause rotation · `[N]` Next photo · `[P]` Server Photos · `[S]` Sky Dome · `[M]` Flight Radar · `[1-3]` Select ISS pass · `[T]` Cycle theme (`Day`/`Evening`/`Night`/`OLED`) · `[B]` Night dim · `[F]` 12/24h · `[H]` Hints · `[Esc]` Exit
+**Dashboard Keyboard Shortcuts:** `[<-/->]` or `[1-7]` Switch slide · `[Space]` Pause rotation · `[N]` Next photo · `[P]` Server Photos · `[S]` Sky Dome (`[1-3]` selects ISS pass on Sky Dome) · `[M]` Flight Radar · `[T]` Cycle theme (`Day`/`Evening`/`Night`/`OLED`) · `[D]` Minimal Night Clock · `[B]` Night dim · `[F]` 12/24h · `[R]` Reload config/events · `[H]` Hints · `[Esc]` Exit
+
+---
+
+## Upgrading & Automated Verification (`v1.5`)
+
+- **Safe One-Command Update (preserves all secrets & configs, validates syntax before deploy):**
+  ```bash
+  sudo bash scripts/update.sh          # pull, backup, verify, deploy
+  sudo bash scripts/update.sh --rollback  # restore .bak files if needed
+  ```
+- **Private Config Backup (`0600` archives in `/var/backups/homeserver_2026/`, keeps last 7):**
+  ```bash
+  sudo bash scripts/backup_configs.sh
+  ```
+- **Run Automated Test Suite (zero external dependencies):**
+  ```bash
+  python3 tests/test_v15.py
+  ```
 
 ---
 
@@ -181,35 +209,41 @@ Runs as unprivileged user `vickybot` inside a strict `systemd` sandbox (`Protect
 
 ```text
 homeserver_2026/
-├── install.sh                             # Interactive full-stack home server installer
+├── install.sh                             # Interactive full-stack home server installer (v1.5)
 ├── README.md                              # Full architecture & setup guide
 ├── LICENSE                                # MIT License
 ├── requirements.txt                       # Python dependencies
 ├── dashboard/
-│   ├── newdash25.py                       # 7-slide fullscreen wall dashboard + :8765 remote
-│   ├── start_dashboard.sh                 # Single-instance launcher with crash-guard fallback
+│   ├── newdash25.py                       # 7-slide fullscreen wall dashboard + :8765 PWA remote (v1.5)
+│   ├── start_dashboard.sh                 # Single-instance launcher with crash-guard & log cap
 │   ├── dashboard.desktop.example          # X11 desktop autostart entry
 │   └── dashboard_config.example.json      # Sanitized dashboard configuration template
 ├── telegram-bot/
-│   ├── vickyhome-telegram-bot.py          # Hardened 2-way Telegram bot + OpenCV security camera
-│   └── vickyhome-auth-alert.py            # Real-time SSH & sudo login/intrusion alert daemon
+│   ├── vickyhome-telegram-bot.py          # Hardened 2-way Telegram bot + dashboard control + OpenCV cam (v1.5)
+│   └── vickyhome-auth-alert.py            # Real-time SSH & sudo login/intrusion alert daemon (v1.5)
 ├── config/
 │   ├── vickyhome-tgbot.conf.example       # Sanitized Telegram bot config template
 │   ├── vickyhome-alerts.conf.example      # Sanitized SSH/sudo alert config template
 │   ├── copyparty.env.example              # Sanitized Copyparty credentials template
 │   └── smb.conf.example                   # Samba LAN share + Recycle Bin config template
 ├── scripts/
-│   └── auto_usb_mount.sh                  # Safe, non-destructive USB drive auto-mount script
+│   ├── auto_usb_mount.sh                  # Safe, non-destructive USB drive auto-mount script
+│   ├── health_watchdog.sh                 # 0% idle-RAM service auto-healer & thermal/disk monitor (v1.5)
+│   ├── backup_configs.sh                  # Private 0600 config backup with 7-archive retention (v1.5)
+│   └── update.sh                          # Syntax-verified one-command updater & rollback helper (v1.5)
 ├── systemd/
 │   ├── filebrowser.service                # FileBrowser (:8080)
 │   ├── copyparty.service                  # Copyparty (:3923)
 │   ├── vickyhome-telegram-bot.service     # Hardened Telegram bot & security cam
 │   ├── vickyhome-auth-alert.service       # Real-time SSH/sudo alert monitor
 │   ├── vickyhome-briefing.service/.timer  # Daily 7:30 AM briefing
-│   └── vickyhome-flight-recap.service/.timer # Daily 9:00 PM flight recap
+│   ├── vickyhome-flight-recap.service/.timer # Daily 9:00 PM flight recap
+│   └── vickyhome-watchdog.service/.timer  # 5-minute health watchdog timer (v1.5)
 ├── udev/
 │   ├── 99-auto-usb-mount.rules            # Safe USB partition auto-mount rule
 │   └── 99-usb-webcam-power.rules          # Disables broken UVC USB webcam autosuspend
+├── tests/
+│   └── test_v15.py                        # Automated unit, BMP, HTTP & Telegram E2E test suite (v1.5)
 └── docs/screenshots/                      # Privacy-blurred live dashboard screenshots
 ```
 

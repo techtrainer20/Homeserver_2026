@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Lightweight real-time SSH & sudo intrusion alert monitor for vickyhome."""
+"""Lightweight real-time SSH & sudo intrusion alert monitor for vickyhome (v1.5)."""
+
+AUTH_ALERT_VERSION = "1.5"
 
 import ipaddress
+import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -43,6 +47,9 @@ def load_conf():
         "TELEGRAM_CHAT_ID": "",
         "ENABLE_SSH_ALERTS": "1",
         "ENABLE_SUDO_ALERTS": "1",
+        "SSH_FAIL_THRESHOLD": "3",
+        "DASH_URL": "http://127.0.0.1:8765",
+        "DASH_TOKEN": "",
     }
     if os.path.exists(CONF_PATH):
         with open(CONF_PATH, "r", encoding="utf-8") as f:
@@ -91,11 +98,13 @@ def _post_with_retry(make_req, label, attempts=3, timeout=10):
         print(f"[{label} error] {last_err}", file=sys.stderr, flush=True)
 
 
-def send_alert(cfg, title, message, priority="high", tags="warning"):
+def send_alert(cfg, title, message, priority="high", tags="warning", dash_banner=False):
     ntfy_topic = cfg.get("NTFY_TOPIC", "")
     ntfy_srv = cfg.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
     tg_tok = cfg.get("TELEGRAM_BOT_TOKEN", "")
     tg_chat = cfg.get("TELEGRAM_CHAT_ID", "")
+    dash_url = cfg.get("DASH_URL", "").rstrip("/")
+    dash_tok = cfg.get("DASH_TOKEN", "")
 
     def _post():
         if not POST_SEM.acquire(timeout=2):
@@ -126,6 +135,28 @@ def send_alert(cfg, title, message, priority="high", tags="warning"):
                     lambda: urllib.request.Request(tg_url, data=payload, headers={"Connection": "close"}, method="POST"),
                     "telegram",
                 )
+
+            if dash_banner and dash_url and dash_tok:
+                q = urllib.parse.urlencode({"token": dash_tok})
+                d_url = f"{dash_url}/api/alert/security?{q}"
+                d_prio = "urgent" if priority == "urgent" else ("warn" if priority == "high" else "info")
+                d_body = json.dumps({
+                    "kind": "AUTH",
+                    "message": title[:140],
+                    "priority": d_prio,
+                    "duration": 90 if d_prio == "urgent" else 45,
+                }).encode("utf-8")
+                d_headers = {
+                    "Content-Type": "application/json",
+                    "X-Dash-Token": dash_tok,
+                    "Connection": "close",
+                }
+                _post_with_retry(
+                    lambda: urllib.request.Request(d_url, data=d_body, headers=d_headers, method="POST"),
+                    "dashboard",
+                    attempts=2,
+                    timeout=3,
+                )
         finally:
             POST_SEM.release()
 
@@ -136,6 +167,10 @@ def main():
     cfg = load_conf()
     ssh_on = cfg.get("ENABLE_SSH_ALERTS", "1") == "1"
     sudo_on = cfg.get("ENABLE_SUDO_ALERTS", "1") == "1"
+    try:
+        lan_fail_thresh = max(1, int(cfg.get("SSH_FAIL_THRESHOLD", "3")))
+    except ValueError:
+        lan_fail_thresh = 3
 
     fail_history = {}
     cooldowns = {}
@@ -147,6 +182,21 @@ def main():
         text=True,
         bufsize=1,
     )
+
+    def _on_stop(_signum, _frame):
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        sys.exit(0)
+
+    for _sn in ("SIGTERM", "SIGINT"):
+        _sv = getattr(signal, _sn, None)
+        if _sv is not None:
+            try:
+                signal.signal(_sv, _on_stop)
+            except Exception:
+                pass
 
     for raw in proc.stdout:
         line = raw.strip()
@@ -172,6 +222,7 @@ def main():
                     f"Server: vickyhome\nUser: {user}\nSource IP: {ip} [{net}]\nMethod: {method}\nTime: {ts}",
                     priority=prio,
                     tags=tags,
+                    dash_banner=(net == "EXTERNAL INTERNET"),
                 )
                 continue
 
@@ -182,7 +233,7 @@ def main():
                 hist = [t for t in fail_history.get(ip, []) if now - t < 60]
                 hist.append(now)
                 fail_history[ip] = hist
-                threshold = 1 if net == "EXTERNAL INTERNET" else 3
+                threshold = 1 if net == "EXTERNAL INTERNET" else lan_fail_thresh
                 last_cd = cooldowns.get(f"fail:{ip}", 0)
                 if len(hist) >= threshold and (now - last_cd) > 45:
                     cooldowns[f"fail:{ip}"] = now
@@ -193,6 +244,7 @@ def main():
                         f"Server: vickyhome\nTarget user: {user}\nAttacker IP: {ip} [{net}]\nFailures in 60s: {len(hist)}\nTime: {ts}",
                         priority="urgent",
                         tags="rotating_light,warning",
+                        dash_banner=True,
                     )
                 continue
 
@@ -211,6 +263,7 @@ def main():
                         f"User: {invoker}\nEvent: {line[-140:]}",
                         priority="urgent",
                         tags="rotating_light,warning",
+                        dash_banner=True,
                     )
                 continue
 

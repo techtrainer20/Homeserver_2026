@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """
-newdash25.py (v1.2) - Redesigned, Modular, Low-overhead Fullscreen Dashboard
+newdash25.py (v1.5) - Redesigned, Modular, Low-overhead Fullscreen Dashboard
 Engineered for Lenovo S10e (Debian i686, 1024x576 resolution, ~1GB RAM).
 Strictly BMP-compliant (U+0000 to U+FFFF) for Debian 32-bit Tcl/Tk.
 """
 
-DASHBOARD_VERSION = "1.2"
+DASHBOARD_VERSION = "1.5"
 
 import os
 import sys
+import copy
+import hmac
 import time
 import glob
 import math
 import json
+import signal
 import random
 import shutil
 import socket
@@ -128,7 +131,8 @@ DEFAULT_CONFIG = {
         "end_hour": 6,
         "brightness_day": 1.0,
         "brightness_evening": 0.85,
-        "brightness_night": 0.5
+        "brightness_night": 0.5,
+        "minimal_clock_screen": False
     },
     "phone_control": {
         "enabled": True,
@@ -164,7 +168,10 @@ DEFAULT_CONFIG = {
         "rain_alert_hours": 2,
         "heat_index_threshold_c": 38.0,
         "aqi_poor_threshold": 100,
-        "battery_low_threshold": 20
+        "battery_low_threshold": 20,
+        "cpu_temp_warn_c": 75.0,
+        "ram_warn_percent": 88.0,
+        "disk_warn_percent": 90.0
     },
     "iot_energy": {
         "enabled": False,
@@ -193,25 +200,230 @@ DEFAULT_CONFIG = {
     }
 }
 
+CONFIG_LOCK = threading.Lock()
+EVENTS_LOCK = threading.Lock()
+VALID_PAGE_KEYS = ("main", "weather", "system", "money", "sky", "flight", "photos")
+
+
+def deep_merge_config(defaults, overrides):
+    """Recursively merge user overrides into defaults without dropping new nested keys."""
+    out = copy.deepcopy(defaults)
+    if not isinstance(overrides, dict):
+        return out
+    for k, v in overrides.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge_config(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def save_config_atomic(cfg_obj=None):
+    target = CONFIG if cfg_obj is None else cfg_obj
+    with CONFIG_LOCK:
+        tmp_path = f"{CONFIG_PATH}.tmp.{os.getpid()}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(target, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, CONFIG_PATH)
+            return True
+        except Exception as e:
+            log_msg(f"Failed to save config atomically: {e}")
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+            return False
+
+
 def load_config():
     if not os.path.exists(CONFIG_PATH):
+        cfg_copy = copy.deepcopy(DEFAULT_CONFIG)
         try:
-            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-                json.dump(DEFAULT_CONFIG, f, indent=2)
+            save_config_atomic(cfg_copy)
             log_msg("Created default dashboard_config.json")
         except Exception as e:
             log_msg(f"Failed to create default config: {e}")
-        return DEFAULT_CONFIG
+        return cfg_copy
 
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             cfg = json.load(f)
-        merged = DEFAULT_CONFIG.copy()
-        merged.update(cfg)
-        return merged
+        return deep_merge_config(DEFAULT_CONFIG, cfg)
     except Exception as e:
         log_msg(f"Error loading config, using defaults: {e}")
-        return DEFAULT_CONFIG
+        return copy.deepcopy(DEFAULT_CONFIG)
+
+
+def get_redacted_config():
+    """Return a copy of CONFIG safe to expose to the Phone Remote (secrets masked)."""
+    with CONFIG_LOCK:
+        snap = copy.deepcopy(CONFIG)
+    if isinstance(snap.get("phone_control"), dict) and snap["phone_control"].get("token"):
+        snap["phone_control"]["token"] = "***REDACTED***"
+    if isinstance(snap.get("adguard"), dict) and snap["adguard"].get("password"):
+        snap["adguard"]["password"] = "***REDACTED***"
+    return snap
+
+
+def apply_config_patch(patch):
+    """Validate and apply safe runtime config updates from the Phone Remote."""
+    if not isinstance(patch, dict):
+        return False, "Invalid JSON payload"
+    changed = []
+    with CONFIG_LOCK:
+        if "location_name" in patch:
+            loc = safe_tcl(str(patch["location_name"]).strip())[:48]
+            if loc:
+                CONFIG["location_name"] = loc
+                changed.append("location_name")
+        if "time_format_24h" in patch:
+            CONFIG["time_format_24h"] = bool(patch["time_format_24h"])
+            changed.append("time_format_24h")
+        if "temperature_unit" in patch:
+            u = str(patch["temperature_unit"]).strip().upper()
+            if u in ("C", "F"):
+                CONFIG["temperature_unit"] = u
+                changed.append("temperature_unit")
+        if "theme" in patch:
+            th = str(patch["theme"]).strip().lower()
+            if th in ("auto", "day", "evening", "night", "oled"):
+                CONFIG["theme"] = th
+                changed.append("theme")
+        if "page_cycle_seconds" in patch:
+            try:
+                CONFIG["page_cycle_seconds"] = max(15, min(3600, int(patch["page_cycle_seconds"])))
+                changed.append("page_cycle_seconds")
+            except (TypeError, ValueError):
+                pass
+        if "extra_page_display_seconds" in patch:
+            try:
+                CONFIG["extra_page_display_seconds"] = max(5, min(300, int(patch["extra_page_display_seconds"])))
+                changed.append("extra_page_display_seconds")
+            except (TypeError, ValueError):
+                pass
+        if "pages_enabled" in patch and isinstance(patch["pages_enabled"], list):
+            clean_pages = [p for p in patch["pages_enabled"] if p in VALID_PAGE_KEYS]
+            if "main" not in clean_pages:
+                clean_pages.insert(0, "main")
+            if clean_pages:
+                CONFIG["pages_enabled"] = clean_pages
+                changed.append("pages_enabled")
+        if "night_mode" in patch and isinstance(patch["night_mode"], dict):
+            nm = patch["night_mode"]
+            cur_nm = CONFIG.setdefault("night_mode", copy.deepcopy(DEFAULT_CONFIG["night_mode"]))
+            if "enabled" in nm:
+                cur_nm["enabled"] = bool(nm["enabled"])
+                changed.append("night_mode.enabled")
+            if "minimal_clock_screen" in nm:
+                cur_nm["minimal_clock_screen"] = bool(nm["minimal_clock_screen"])
+                changed.append("night_mode.minimal_clock_screen")
+            for hr_k in ("start_hour", "end_hour"):
+                if hr_k in nm:
+                    try:
+                        cur_nm[hr_k] = max(0, min(23, int(nm[hr_k])))
+                        changed.append(f"night_mode.{hr_k}")
+                    except (TypeError, ValueError):
+                        pass
+            for br_k in ("brightness_day", "brightness_evening", "brightness_night"):
+                if br_k in nm:
+                    try:
+                        cur_nm[br_k] = round(max(0.2, min(1.0, float(nm[br_k]))), 2)
+                        changed.append(f"night_mode.{br_k}")
+                    except (TypeError, ValueError):
+                        pass
+        if "slideshow" in patch and isinstance(patch["slideshow"], dict):
+            sl = patch["slideshow"]
+            cur_sl = CONFIG.setdefault("slideshow", copy.deepcopy(DEFAULT_CONFIG["slideshow"]))
+            for sl_k in ("interval_seconds", "server_photo_interval_seconds"):
+                if sl_k in sl:
+                    try:
+                        cur_sl[sl_k] = max(4, min(600, int(sl[sl_k])))
+                        changed.append(f"slideshow.{sl_k}")
+                    except (TypeError, ValueError):
+                        pass
+    if not changed:
+        return False, "No valid settings provided"
+    ok = save_config_atomic(CONFIG)
+    if not ok:
+        return False, "Failed to persist config"
+    return True, f"Saved ({', '.join(changed[:4])}{'...' if len(changed) > 4 else ''})"
+
+
+def load_raw_events():
+    with EVENTS_LOCK:
+        if not os.path.exists(EVENTS_PATH):
+            return []
+        try:
+            with open(EVENTS_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            evs = data.get("events", [])
+            return [e for e in evs if isinstance(e, dict) and e.get("title") and e.get("date")]
+        except Exception as e:
+            log_msg(f"Error reading events file: {e}")
+            return []
+
+
+def save_raw_events(events_list):
+    with EVENTS_LOCK:
+        tmp_path = f"{EVENTS_PATH}.tmp.{os.getpid()}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump({"events": events_list}, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, EVENTS_PATH)
+            return True
+        except Exception as e:
+            log_msg(f"Error saving events file: {e}")
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+            return False
+
+
+def parse_upcoming_events(raw_events, today=None):
+    if today is None:
+        today = datetime.date.today()
+    parsed = []
+    for ev in raw_events:
+        try:
+            ev_d = datetime.datetime.strptime(ev["date"], "%Y-%m-%d").date()
+            delta = (ev_d - today).days
+            if delta >= 0:
+                if delta == 0:
+                    countdown_str = "TODAY"
+                elif delta == 1:
+                    countdown_str = "Tomorrow"
+                else:
+                    countdown_str = f"in {delta} days"
+                parsed.append({
+                    "title": safe_tcl(ev["title"]),
+                    "date": ev["date"],
+                    "days_left": delta,
+                    "badge": countdown_str
+                })
+        except Exception:
+            pass
+    parsed.sort(key=lambda x: x["days_left"])
+    return parsed
+
+
+def read_log_tail(max_lines=40):
+    if not os.path.exists(LOG_PATH):
+        return []
+    try:
+        with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+        return [ln.rstrip("\r\n") for ln in lines[-max_lines:]]
+    except Exception:
+        return []
+
 
 CONFIG = load_config()
 
@@ -352,14 +564,22 @@ class DashboardState:
         }
         self.events = []
         self.alerts = []
+        self.alert_history = []
         self.user_message = None
         self.user_message_until = 0
+        self.user_message_priority = "info"
         self.timer_seconds_remaining = None
         self.timer_is_ringing = False
         self.active_page = 0
         self.rotation_paused = False
         self.night_mode_active = False
+        self.night_sleep_active = False
+        self.night_sleep_toggle_req = None
+        self.config_reload_req = False
         self.health_warning = None
+        self.health_score = 100
+        self.health_grade = "OPTIMAL"
+        self.health_issues = []
         self.last_ui_tick = time.time()
         self.skip_photo_requested = False
         self.flights = []
@@ -381,6 +601,83 @@ class DashboardState:
         self.sky_pass_cycle_req = False
 
 STATE = DashboardState()
+
+
+def compute_health_score(sys_stats, alerts_cfg=None):
+    """Compute a 0-100 unified server health score, grade, and active issues."""
+    acfg = alerts_cfg or CONFIG.get("alerts", {})
+    temp_warn = float(acfg.get("cpu_temp_warn_c", 75.0))
+    ram_warn = float(acfg.get("ram_warn_percent", 88.0))
+    disk_warn = float(acfg.get("disk_warn_percent", 90.0))
+
+    score = 100
+    issues = []
+
+    cpu_t = float(sys_stats.get("cpu_temp") or 0.0)
+    if cpu_t >= temp_warn + 7.0:
+        score -= 28
+        issues.append(f"CPU Hot ({cpu_t:.1f}C)")
+    elif cpu_t >= temp_warn:
+        score -= 14
+        issues.append(f"CPU Warm ({cpu_t:.1f}C)")
+
+    ram_p = float(sys_stats.get("ram_percent") or 0.0)
+    if ram_p >= min(97.0, ram_warn + 7.0):
+        score -= 22
+        issues.append(f"RAM Critical ({ram_p:.0f}%)")
+    elif ram_p >= ram_warn:
+        score -= 10
+        issues.append(f"RAM High ({ram_p:.0f}%)")
+
+    disk_p = float(sys_stats.get("disk_percent") or 0.0)
+    if disk_p >= min(97.0, disk_warn + 5.0):
+        score -= 25
+        issues.append(f"Disk Almost Full ({disk_p:.0f}%)")
+    elif disk_p >= disk_warn:
+        score -= 12
+        issues.append(f"Disk High ({disk_p:.0f}%)")
+
+    inet = str(sys_stats.get("inet_ping") or "--")
+    if inet == "Offline":
+        score -= 25
+        issues.append("Internet Offline")
+
+    svcs = sys_stats.get("services") or {}
+    if svcs:
+        down = [name for name, ok in svcs.items() if not ok]
+        if down:
+            penalty = min(30, len(down) * 8)
+            score -= penalty
+            issues.append("Down: " + ",".join(down[:3]) + ("+" if len(down) > 3 else ""))
+
+    score = max(0, min(100, int(round(score))))
+    if score >= 85:
+        grade = "OPTIMAL"
+    elif score >= 60:
+        grade = "WARN"
+    else:
+        grade = "CRITICAL"
+    return score, grade, issues
+
+
+def record_alert_event(kind, message, priority="info"):
+    """Append an alert/event entry to the rolling in-memory history (max 25)."""
+    entry = {
+        "ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "kind": safe_tcl(str(kind))[:24],
+        "message": safe_tcl(str(message))[:180],
+        "priority": str(priority or "info").lower(),
+    }
+    with STATE.lock:
+        STATE.alert_history = [entry] + STATE.alert_history[:24]
+
+
+def refresh_events_state():
+    raw_events = load_raw_events()
+    parsed = parse_upcoming_events(raw_events)
+    with STATE.lock:
+        STATE.events = parsed[:5]
+    return parsed
 
 # Moon phase calculation using BMP characters only
 def get_moon_phase(dt=None):
@@ -439,12 +736,13 @@ def set_screen_brightness(level):
         lvl = max(0.2, min(1.0, float(level)))
         with STATE.lock:
             STATE.brightness_level = round(lvl, 2)
-        subprocess.run(
-            f"xrandr --output {XRANDR_OUTPUT} --brightness {lvl:.2f}",
-            shell=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
-        )
+        if shutil.which("xrandr"):
+            subprocess.run(
+                ["xrandr", "--output", str(XRANDR_OUTPUT), "--brightness", f"{lvl:.2f}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
     except Exception as e:
         log_msg(f"Brightness set error: {e}")
 
@@ -897,7 +1195,9 @@ def system_stats_worker():
     last_services = {lbl: False for lbl, _ in CORE_SERVICE_SPECS}
     last_lan_ip = _get_lan_ip()
     last_usb = _read_usb_status()
-    last_sec = (False, 0, "")
+    last_sec = _read_security_status()
+    prev_sec_events = last_sec[1]
+    prev_inet_offline = False
 
     while True:
         try:
@@ -970,21 +1270,29 @@ def system_stats_worker():
             prev_rx, prev_tx, prev_net_ts = cur_rx, cur_tx, now_net_ts
 
             bat_status = "AC Online"
+            bat_percent = 100
             acad_path = "/sys/class/power_supply/ACAD/online"
             bat_path = "/sys/class/power_supply/BAT0"
             ac_online = True
             if os.path.exists(acad_path):
                 try:
-                    ac_online = open(acad_path).read().strip() == "1"
-                except: pass
+                    with open(acad_path, "r", encoding="utf-8") as f:
+                        ac_online = f.read().strip() == "1"
+                except Exception:
+                    pass
 
             if os.path.exists(bat_path):
                 try:
-                    b_stat = open(os.path.join(bat_path, "status")).read().strip()
+                    cap_p = os.path.join(bat_path, "capacity")
+                    if os.path.exists(cap_p):
+                        with open(cap_p, "r", encoding="utf-8") as f:
+                            bat_percent = max(0, min(100, int(f.read().strip())))
+                    with open(os.path.join(bat_path, "status"), "r", encoding="utf-8") as f:
+                        b_stat = f.read().strip()
                     if not ac_online:
-                        bat_status = f"Battery ({b_stat})"
+                        bat_status = f"Battery {bat_percent}% ({b_stat})"
                     else:
-                        bat_status = "AC Powered"
+                        bat_status = f"AC ({bat_percent}%)" if bat_percent < 100 else "AC Powered"
                 except Exception:
                     pass
 
@@ -1099,6 +1407,7 @@ def system_stats_worker():
                 STATE.system["usb_status"] = last_usb
                 STATE.system["uptime_str"] = uptime_str
                 STATE.system["battery_status"] = bat_status
+                STATE.system["battery_percent"] = bat_percent
                 STATE.system["router_ping"] = router_ms
                 STATE.system["inet_ping"] = inet_ms
                 STATE.system["lan_ip"] = last_lan_ip
@@ -1120,11 +1429,39 @@ def system_stats_worker():
                 STATE.system["ram_history"] = r_hist
                 STATE.system["net_history"] = n_hist
 
+                h_score, h_grade, h_issues = compute_health_score(STATE.system)
+                STATE.health_score = h_score
+                STATE.health_grade = h_grade
+                STATE.health_issues = h_issues
+                if h_grade == "CRITICAL" and h_issues:
+                    STATE.health_warning = " | ".join(h_issues[:2])
+                elif h_grade == "WARN" and h_issues and any(("Hot" in x or "Full" in x or "Critical" in x) for x in h_issues):
+                    STATE.health_warning = h_issues[0]
+                else:
+                    STATE.health_warning = None
+
                 if inet_ms == "Offline":
                     if "[ALERT] Internet connection down" not in STATE.alerts:
                         STATE.alerts.append("[ALERT] Internet connection down")
                 else:
                     STATE.alerts = [a for a in STATE.alerts if "Internet connection down" not in a]
+
+            if inet_ms == "Offline" and not prev_inet_offline:
+                prev_inet_offline = True
+                record_alert_event("NETWORK", "Internet connection went offline", "urgent")
+            elif inet_ms != "Offline" and prev_inet_offline:
+                prev_inet_offline = False
+                record_alert_event("NETWORK", f"Internet restored ({inet_ms})", "info")
+
+            if last_sec[1] > prev_sec_events:
+                prev_sec_events = last_sec[1]
+                ev_desc = last_sec[2] or "Motion detected"
+                alert_txt = f"SECURITY ALERT: {ev_desc}"
+                with STATE.lock:
+                    STATE.user_message = safe_tcl(alert_txt)
+                    STATE.user_message_priority = "urgent"
+                    STATE.user_message_until = time.time() + 60
+                record_alert_event("SECURITY", alert_txt, "urgent")
 
         except Exception as e:
             log_msg(f"System stats worker error: {e}")
@@ -1134,34 +1471,7 @@ def system_stats_worker():
 def events_worker():
     while True:
         try:
-            if os.path.exists(EVENTS_PATH):
-                with open(EVENTS_PATH, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                raw_events = data.get("events", [])
-                today = datetime.date.today()
-                parsed = []
-                for ev in raw_events:
-                    try:
-                        ev_d = datetime.datetime.strptime(ev["date"], "%Y-%m-%d").date()
-                        delta = (ev_d - today).days
-                        if delta >= 0:
-                            if delta == 0:
-                                countdown_str = "TODAY"
-                            elif delta == 1:
-                                countdown_str = "Tomorrow"
-                            else:
-                                countdown_str = f"in {delta} days"
-                            parsed.append({
-                                "title": safe_tcl(ev["title"]),
-                                "date": ev["date"],
-                                "days_left": delta,
-                                "badge": countdown_str
-                            })
-                    except Exception:
-                        pass
-                parsed.sort(key=lambda x: x["days_left"])
-                with STATE.lock:
-                    STATE.events = parsed[:5]
+            refresh_events_state()
         except Exception as e:
             log_msg(f"Events worker error: {e}")
         time.sleep(300)
@@ -2074,17 +2384,77 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def _extract_token(self, parsed):
+        params = urllib.parse.parse_qs(parsed.query)
+        tok = params.get("token", [""])[0]
+        if not tok:
+            tok = (self.headers.get("X-Dash-Token") or "").strip()
+        if not tok:
+            auth_hdr = (self.headers.get("Authorization") or "").strip()
+            if auth_hdr.lower().startswith("bearer "):
+                tok = auth_hdr[7:].strip()
+        return tok
+
+    def _check_auth(self, parsed):
+        tok = self._extract_token(parsed)
+        expected = str(CONFIG.get("phone_control", {}).get("token", "CHANGE_ME_TOKEN"))
+        if not tok or not hmac.compare_digest(tok, expected):
+            return False, tok
+        return True, tok
+
+    def _send_json(self, payload, status=200):
+        raw = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
-        params = urllib.parse.parse_qs(parsed.query)
-        token = params.get("token", [""])[0]
 
-        expected_token = CONFIG["phone_control"].get("token", "CHANGE_ME_TOKEN")
-        if token != expected_token:
-            self.send_response(401)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+        if parsed.path == "/icon.svg":
+            svg = (
+                '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
+                '<rect width="128" height="128" rx="28" fill="#0B1120"/>'
+                '<rect x="14" y="20" width="100" height="66" rx="10" fill="#151F32" stroke="#38BDF8" stroke-width="5"/>'
+                '<circle cx="42" cy="53" r="14" fill="#38BDF8"/>'
+                '<rect x="66" y="40" width="36" height="8" rx="4" fill="#E2E8F0"/>'
+                '<rect x="66" y="56" width="24" height="8" rx="4" fill="#10B981"/>'
+                '<rect x="44" y="96" width="40" height="8" rx="4" fill="#64748B"/>'
+                '</svg>'
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Length", str(len(svg)))
             self.end_headers()
-            self.wfile.write(b"<h3>Access Denied: Invalid or missing token</h3>")
+            self.wfile.write(svg)
+            return
+
+        authed, token = self._check_auth(parsed)
+        if not authed:
+            if parsed.path.startswith("/api/"):
+                self._send_json({"error": "Unauthorized"}, status=401)
+            else:
+                self.send_response(401)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(b"<h3>Access Denied: Invalid or missing token</h3>")
+            return
+
+        if parsed.path == "/manifest.json":
+            start_url = "/?" + urllib.parse.urlencode({"token": token})
+            manifest = {
+                "name": f"HomeServer Wall Remote v{DASHBOARD_VERSION}",
+                "short_name": "Wall Remote",
+                "start_url": start_url,
+                "display": "standalone",
+                "background_color": "#070C16",
+                "theme_color": "#0B1120",
+                "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}],
+            }
+            self._send_json(manifest)
             return
 
         if parsed.path == "/api/flights":
@@ -2096,10 +2466,7 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
                     "flights": list(STATE.flights),
                     "preview_flights": list(STATE.preview_flights),
                 }
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(payload).encode("utf-8"))
+            self._send_json(payload)
             return
 
         if parsed.path == "/api/sky":
@@ -2108,10 +2475,44 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
                     "location": CONFIG.get("location_name", "Chennai"),
                     "space": dict(STATE.space),
                 }
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(payload).encode("utf-8"))
+            self._send_json(payload)
+            return
+
+        if parsed.path == "/api/health":
+            with STATE.lock:
+                s = dict(STATE.system)
+                payload = {
+                    "version": DASHBOARD_VERSION,
+                    "score": STATE.health_score,
+                    "grade": STATE.health_grade,
+                    "issues": list(STATE.health_issues),
+                    "ui_lag_seconds": round(max(0.0, time.time() - STATE.last_ui_tick), 1),
+                    "cpu_percent": s.get("cpu_percent", 0.0),
+                    "cpu_temp": s.get("cpu_temp", 0.0),
+                    "ram_percent": s.get("ram_percent", 0.0),
+                    "disk_percent": s.get("disk_percent", 0.0),
+                    "inet_ping": s.get("inet_ping", "--"),
+                    "uptime_str": s.get("uptime_str", "--"),
+                    "services": dict(s.get("services") or {}),
+                    "security_armed": bool(s.get("security_armed", False)),
+                }
+            self._send_json(payload)
+            return
+
+        if parsed.path == "/api/events":
+            raw_ev = load_raw_events()
+            upcoming = parse_upcoming_events(raw_ev)
+            self._send_json({"events": raw_ev, "upcoming": upcoming})
+            return
+
+        if parsed.path == "/api/config":
+            self._send_json({"config": get_redacted_config()})
+            return
+
+        if parsed.path == "/api/logs":
+            with STATE.lock:
+                hist = list(STATE.alert_history)
+            self._send_json({"alerts": hist, "lines": read_log_tail(40)})
             return
 
         if parsed.path == "/api/status":
@@ -2127,11 +2528,17 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
                     "active_page_name": page_names[cur_p] if 0 <= cur_p < len(page_names) else "Main",
                     "rotation_paused": STATE.rotation_paused,
                     "night_mode": STATE.night_mode_active,
+                    "night_sleep": STATE.night_sleep_active,
                     "theme": CONFIG.get("theme", "auto"),
                     "time_format_24h": CONFIG.get("time_format_24h", False),
                     "brightness": STATE.brightness_level,
                     "timer_remaining": STATE.timer_seconds_remaining,
                     "flights_count": len(STATE.flights),
+                    "events_count": len(STATE.events),
+                    "health_score": STATE.health_score,
+                    "health_grade": STATE.health_grade,
+                    "health_issues": list(STATE.health_issues),
+                    "alert_history": list(STATE.alert_history[:12]),
                     "weather": {
                         "temp": w.get("temp", "--"),
                         "feels": w.get("feels", "--"),
@@ -2151,6 +2558,8 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
                         "disk_free_gb": s.get("disk_free_gb", 0.0),
                         "usb_status": s.get("usb_status", "Not mounted"),
                         "uptime_str": s.get("uptime_str", "--"),
+                        "battery_status": s.get("battery_status", "AC"),
+                        "battery_percent": s.get("battery_percent", 100),
                         "inet_ping": s.get("inet_ping", "--"),
                         "router_ping": s.get("router_ping", "--"),
                         "lan_ip": s.get("lan_ip", "--"),
@@ -2166,42 +2575,56 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
                         "security_last": s.get("security_last", ""),
                     },
                 }
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(payload).encode("utf-8"))
+            self._send_json(payload)
             return
 
+        manifest_href = "/manifest.json?" + urllib.parse.urlencode({"token": token})
+        js_token = json.dumps(token)
         html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0B1120">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="manifest" href="{manifest_href}">
 <title>Wall Dashboard Control v{DASHBOARD_VERSION}</title>
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
-  body {{ background: #070C16; color: #F8FAFC; padding: 14px 14px 72px; max-width: 540px; margin: 0 auto; }}
-  .top-bar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }}
-  h1 {{ font-size: 1.25rem; color: #38BDF8; letter-spacing: 0.2px; }}
-  .ver-pill {{ background: #172554; color: #7DD3FC; border: 1px solid #1D4ED8; border-radius: 999px; padding: 3px 10px; font-size: 0.75rem; font-weight: 700; }}
-  .status-strip {{ display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }}
-  .pill {{ display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 999px; font-size: 0.76rem; font-weight: 600; background: #151F32; border: 1px solid #22324F; color: #CBD5E1; }}
+  body {{ background: #070C16; color: #F8FAFC; padding: 14px 14px 78px; max-width: 560px; margin: 0 auto; }}
+  .top-bar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }}
+  h1 {{ font-size: 1.22rem; color: #38BDF8; letter-spacing: 0.2px; }}
+  .top-badges {{ display: flex; align-items: center; gap: 6px; }}
+  .ver-pill {{ background: #172554; color: #7DD3FC; border: 1px solid #1D4ED8; border-radius: 999px; padding: 3px 10px; font-size: 0.74rem; font-weight: 700; }}
+  .health-pill {{ border-radius: 999px; padding: 3px 10px; font-size: 0.74rem; font-weight: 800; border: 1px solid #065F46; background: #06281E; color: #34D399; }}
+  .health-warn {{ border-color: #92400E; background: #2A1906; color: #FBBF24; }}
+  .health-crit {{ border-color: #991B1B; background: #2A0A0A; color: #FCA5A5; }}
+  .status-strip {{ display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }}
+  .pill {{ display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; background: #151F32; border: 1px solid #22324F; color: #CBD5E1; }}
   .pill-ok {{ border-color: #065F46; color: #34D399; background: #06281E; }}
   .pill-warn {{ border-color: #92400E; color: #FBBF24; background: #2A1906; }}
   .pill-err {{ border-color: #991B1B; color: #FCA5A5; background: #2A0A0A; }}
+  .tabs {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 12px; background: #0D1526; padding: 5px; border-radius: 12px; border: 1px solid #1E2E4A; }}
+  .tab-btn {{ padding: 8px 4px; border-radius: 8px; border: none; background: transparent; color: #94A3B8; font-size: 0.8rem; font-weight: 700; cursor: pointer; margin-top: 0; }}
+  .tab-btn.active {{ background: #0284C7; color: #FFFFFF; }}
+  .tab-panel {{ display: none; }}
+  .tab-panel.active {{ display: block; }}
   .card {{ background: #111A2C; border-radius: 14px; padding: 14px; margin-bottom: 12px; border: 1px solid #1E2E4A; }}
   .card h2 {{ font-size: 0.78rem; margin-bottom: 10px; color: #94A3B8; text-transform: uppercase; letter-spacing: 0.8px; display: flex; justify-content: space-between; align-items: center; }}
   .stat-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }}
   .stat-box {{ background: #0B1220; border: 1px solid #1C2A44; border-radius: 10px; padding: 8px 10px; }}
-  .stat-k {{ font-size: 0.68rem; color: #64748B; text-transform: uppercase; font-weight: 700; }}
-  .stat-v {{ font-size: 1.02rem; font-weight: 700; color: #F8FAFC; margin-top: 2px; }}
-  .stat-s {{ font-size: 0.7rem; color: #94A3B8; margin-top: 1px; }}
+  .stat-k {{ font-size: 0.67rem; color: #64748B; text-transform: uppercase; font-weight: 700; }}
+  .stat-v {{ font-size: 1.0rem; font-weight: 700; color: #F8FAFC; margin-top: 2px; }}
+  .stat-s {{ font-size: 0.69rem; color: #94A3B8; margin-top: 1px; }}
   .svc-row {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }}
   .svc-chip {{ padding: 3px 8px; border-radius: 6px; font-size: 0.72rem; font-weight: 700; background: #0B1220; border: 1px solid #1E293B; color: #94A3B8; }}
   .svc-on {{ color: #34D399; border-color: #065F46; background: #072219; }}
   .svc-off {{ color: #FCA5A5; border-color: #991B1B; background: #260B0B; }}
-  button, input, select {{ width: 100%; padding: 10px 12px; border-radius: 9px; border: none; font-size: 0.92rem; margin-top: 6px; }}
+  button, input, select {{ width: 100%; padding: 10px 12px; border-radius: 9px; border: none; font-size: 0.9rem; margin-top: 6px; }}
   input, select {{ background: #09111E; color: #F8FAFC; border: 1px solid #334155; }}
+  input[type=checkbox] {{ width: 18px; height: 18px; margin: 0; accent-color: #38BDF8; }}
   button {{ background: #0284C7; color: #FFFFFF; font-weight: 600; cursor: pointer; transition: transform 0.1s, opacity 0.15s; }}
   button:active {{ transform: scale(0.97); }}
   .btn-row {{ display: flex; gap: 8px; margin-top: 6px; }}
@@ -2216,7 +2639,16 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
   .range-wrap {{ display: flex; align-items: center; gap: 10px; margin-top: 6px; }}
   input[type=range] {{ flex: 1; padding: 0; height: 8px; accent-color: #38BDF8; background: transparent; border: none; }}
   .links-grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }}
-  .link-btn {{ display: block; text-align: center; text-decoration: none; padding: 10px; border-radius: 9px; background: #0B1220; border: 1px solid #22324F; color: #7DD3FC; font-weight: 600; font-size: 0.86rem; }}
+  .link-btn {{ display: block; text-align: center; text-decoration: none; padding: 10px; border-radius: 9px; background: #0B1220; border: 1px solid #22324F; color: #7DD3FC; font-weight: 600; font-size: 0.85rem; }}
+  .list-item {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; background: #0B1220; border: 1px solid #1C2A44; border-radius: 10px; padding: 9px 11px; margin-bottom: 7px; }}
+  .list-main {{ flex: 1; min-width: 0; }}
+  .list-title {{ font-size: 0.9rem; font-weight: 700; color: #F8FAFC; word-break: break-word; }}
+  .list-sub {{ font-size: 0.74rem; color: #94A3B8; margin-top: 2px; }}
+  .mini-btn {{ width: auto; padding: 6px 10px; font-size: 0.76rem; margin-top: 0; }}
+  .field-row {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; }}
+  .field-row label {{ font-size: 0.84rem; color: #CBD5E1; flex: 1; }}
+  .field-row input:not([type=checkbox]), .field-row select {{ width: 55%; margin-top: 0; padding: 7px 10px; font-size: 0.86rem; }}
+  .log-box {{ background: #050912; border: 1px solid #1C2A44; border-radius: 10px; padding: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.72rem; color: #94A3B8; max-height: 260px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; line-height: 1.45; }}
   #toast {{ position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #0F172A; color: #38BDF8; border: 1px solid #38BDF8; padding: 9px 16px; border-radius: 999px; font-size: 0.85rem; font-weight: 600; opacity: 0; pointer-events: none; transition: opacity 0.2s; z-index: 99; max-width: 90%; text-align: center; }}
   #toast.show {{ opacity: 1; }}
 </style>
@@ -2224,7 +2656,10 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
 <body>
   <div class="top-bar">
     <h1>Wall Dashboard Remote</h1>
-    <span class="ver-pill">v{DASHBOARD_VERSION}</span>
+    <div class="top-badges">
+      <span id="pHealth" class="health-pill">Health --</span>
+      <span class="ver-pill">v{DASHBOARD_VERSION}</span>
+    </div>
   </div>
   <div class="status-strip">
     <span id="pSlide" class="pill pill-ok">Slide: --</span>
@@ -2232,104 +2667,165 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
     <span id="pNet" class="pill">Net: --</span>
   </div>
 
-  <div class="card">
-    <h2>Live Telemetry <span id="stUpdated" style="color:#38BDF8;font-size:0.72rem;">Syncing...</span></h2>
-    <div class="stat-grid">
-      <div class="stat-box"><div class="stat-k">Weather</div><div class="stat-v" id="stTemp">--</div><div class="stat-s" id="stCond">--</div></div>
-      <div class="stat-box"><div class="stat-k">CPU / Temp</div><div class="stat-v" id="stCpu">--</div><div class="stat-s" id="stTempC">--</div></div>
-      <div class="stat-box"><div class="stat-k">RAM / Disk</div><div class="stat-v" id="stRam">--</div><div class="stat-s" id="stDisk">--</div></div>
-      <div class="stat-box"><div class="stat-k">Bandwidth</div><div class="stat-v" id="stRx">--</div><div class="stat-s" id="stTx">--</div></div>
-      <div class="stat-box"><div class="stat-k">AdGuard</div><div class="stat-v" id="stAds">--</div><div class="stat-s" id="stAdsPct">--</div></div>
-      <div class="stat-box"><div class="stat-k">Uptime</div><div class="stat-v" id="stUp">--</div><div class="stat-s" id="stUsb">--</div></div>
-    </div>
-    <div class="svc-row" id="svcRow"></div>
+  <div class="tabs">
+    <button class="tab-btn active" id="tb-ctrl" onclick="switchTab('ctrl')">Control</button>
+    <button class="tab-btn" id="tb-events" onclick="switchTab('events')">Events</button>
+    <button class="tab-btn" id="tb-alerts" onclick="switchTab('alerts')">Alerts</button>
+    <button class="tab-btn" id="tb-cfg" onclick="switchTab('cfg')">Settings</button>
   </div>
 
-  <div class="card">
-    <h2>Slide Switcher <span id="rotState" style="color:#FBBF24;font-size:0.72rem;"></span></h2>
-    <div class="page-grid">
-      <button id="pg0" onclick="setPage(0)">1. Main</button>
-      <button id="pg1" onclick="setPage(1)">2. Weather</button>
-      <button id="pg2" onclick="setPage(2)">3. System</button>
-      <button id="pg3" onclick="setPage(3)">4. Money</button>
-      <button id="pg4" onclick="setPage(4)">5. Sky Dome</button>
-      <button id="pg5" onclick="setPage(5)">6. Flight Radar</button>
-      <button id="pg6" style="grid-column: span 2;" onclick="setPage(6)">7. Server Photos Gallery</button>
+  <div class="tab-panel active" id="tab-ctrl">
+    <div class="card">
+      <h2>Live Telemetry <span id="stUpdated" style="color:#38BDF8;font-size:0.72rem;">Syncing...</span></h2>
+      <div class="stat-grid">
+        <div class="stat-box"><div class="stat-k">Weather</div><div class="stat-v" id="stTemp">--</div><div class="stat-s" id="stCond">--</div></div>
+        <div class="stat-box"><div class="stat-k">CPU / Temp</div><div class="stat-v" id="stCpu">--</div><div class="stat-s" id="stTempC">--</div></div>
+        <div class="stat-box"><div class="stat-k">RAM / Disk</div><div class="stat-v" id="stRam">--</div><div class="stat-s" id="stDisk">--</div></div>
+        <div class="stat-box"><div class="stat-k">Bandwidth</div><div class="stat-v" id="stRx">--</div><div class="stat-s" id="stTx">--</div></div>
+        <div class="stat-box"><div class="stat-k">AdGuard</div><div class="stat-v" id="stAds">--</div><div class="stat-s" id="stAdsPct">--</div></div>
+        <div class="stat-box"><div class="stat-k">Uptime</div><div class="stat-v" id="stUp">--</div><div class="stat-s" id="stUsb">--</div></div>
+      </div>
+      <div class="svc-row" id="svcRow"></div>
     </div>
-    <div class="btn-row" style="margin-top:8px;">
-      <button class="btn-muted" onclick="stepPage(-1)">&lt; Prev</button>
-      <button class="btn-amber" onclick="skipPhoto()">Next Photo</button>
-      <button id="btnPause" onclick="togglePause()">Pause</button>
-      <button class="btn-muted" onclick="stepPage(1)">Next &gt;</button>
+
+    <div class="card">
+      <h2>Slide Switcher <span id="rotState" style="color:#FBBF24;font-size:0.72rem;"></span></h2>
+      <div class="page-grid">
+        <button id="pg0" onclick="setPage(0)">1. Main</button>
+        <button id="pg1" onclick="setPage(1)">2. Weather</button>
+        <button id="pg2" onclick="setPage(2)">3. System</button>
+        <button id="pg3" onclick="setPage(3)">4. Money</button>
+        <button id="pg4" onclick="setPage(4)">5. Sky Dome</button>
+        <button id="pg5" onclick="setPage(5)">6. Flight Radar</button>
+        <button id="pg6" style="grid-column: span 2;" onclick="setPage(6)">7. Server Photos Gallery</button>
+      </div>
+      <div class="btn-row" style="margin-top:8px;">
+        <button class="btn-muted" onclick="stepPage(-1)">&lt; Prev</button>
+        <button class="btn-amber" onclick="skipPhoto()">Next Photo</button>
+        <button id="btnPause" onclick="togglePause()">Pause</button>
+        <button class="btn-muted" onclick="stepPage(1)">Next &gt;</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Banner Message</h2>
+      <input type="text" id="msgText" placeholder="e.g. Dinner is ready!" />
+      <div class="btn-row" style="margin-top:8px;">
+        <select id="msgPrio">
+          <option value="info" selected>Info</option>
+          <option value="warn">Warning</option>
+          <option value="urgent">Urgent</option>
+        </select>
+        <select id="msgDur">
+          <option value="30">30 sec</option>
+          <option value="60" selected>1 min</option>
+          <option value="300">5 mins</option>
+          <option value="900">15 mins</option>
+        </select>
+        <button onclick="sendMsg()">Show</button>
+        <button class="btn-muted" onclick="clearMsg()">Clear</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Display, Theme &amp; Brightness <span id="briLbl" style="color:#38BDF8;">100%</span></h2>
+      <div class="range-wrap">
+        <span style="font-size:0.8rem;color:#94A3B8;">20%</span>
+        <input type="range" id="briSlider" min="20" max="100" step="5" value="100" oninput="document.getElementById('briLbl').textContent=this.value+'%'" onchange="setBrightness(this.value/100)" />
+        <span style="font-size:0.8rem;color:#94A3B8;">100%</span>
+      </div>
+      <div class="btn-row" style="margin-top:10px;">
+        <button class="btn-muted" onclick="setTheme('auto')">Auto</button>
+        <button class="btn-muted" onclick="setTheme('day')">Day</button>
+        <button class="btn-muted" onclick="setTheme('evening')">Evening</button>
+        <button class="btn-muted" onclick="setTheme('night')">Night</button>
+        <button class="btn-muted" onclick="setTheme('oled')">OLED</button>
+      </div>
+      <div class="btn-row" style="margin-top:8px;">
+        <button class="btn-muted" onclick="toggleTimeFmt()">12h / 24h</button>
+        <button id="btnSleep" class="btn-muted" onclick="toggleNightSleep()">Night Clock</button>
+        <button class="btn-green" onclick="toggleMap()">Flight Map</button>
+        <button class="btn-amber" onclick="toggleSky()">Sky Dome</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Countdown Timer <span id="tmrLbl" style="color:#FBBF24;"></span></h2>
+      <div class="btn-row">
+        <button onclick="setTimer(60)">1m</button>
+        <button onclick="setTimer(300)">5m</button>
+        <button onclick="setTimer(600)">10m</button>
+        <button onclick="setTimer(900)">15m</button>
+        <button onclick="setTimer(1800)">30m</button>
+      </div>
+      <div class="btn-row" style="margin-top:8px;">
+        <input type="number" id="customMin" min="1" max="180" placeholder="Custom mins" />
+        <button onclick="setCustomTimer()">Start</button>
+        <button class="btn-red" onclick="cancelTimer()">Cancel</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Server Apps</h2>
+      <div class="links-grid">
+        <a class="link-btn" id="lnkFb" target="_blank">FileBrowser (:8080)</a>
+        <a class="link-btn" id="lnkCp" target="_blank">Copyparty (:3923)</a>
+        <a class="link-btn" id="lnkAg" target="_blank">AdGuard Home (:8081)</a>
+        <a class="link-btn" id="lnkCk" target="_blank">Cockpit HUD (:9090)</a>
+      </div>
     </div>
   </div>
 
-  <div class="card">
-    <h2>Banner Message</h2>
-    <input type="text" id="msgText" placeholder="e.g. Dinner is ready!" />
-    <div class="btn-row" style="margin-top:8px;">
-      <select id="msgDur">
-        <option value="30">30 sec</option>
-        <option value="60" selected>1 min</option>
-        <option value="300">5 mins</option>
-        <option value="900">15 mins</option>
-      </select>
-      <button onclick="sendMsg()">Show</button>
-      <button class="btn-muted" onclick="clearMsg()">Clear</button>
+  <div class="tab-panel" id="tab-events">
+    <div class="card">
+      <h2>Add Upcoming Event / Reminder</h2>
+      <input type="text" id="evTitle" placeholder="Event title (e.g. Mom's Birthday)" maxlength="60" />
+      <div class="btn-row" style="margin-top:8px;">
+        <input type="date" id="evDate" />
+        <button class="btn-green" onclick="addEvent()">Add Event</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Saved Events <span id="evCount" style="color:#38BDF8;">0</span></h2>
+      <div id="evList"><div class="list-sub">Loading...</div></div>
     </div>
   </div>
 
-  <div class="card">
-    <h2>Display, Theme &amp; Brightness <span id="briLbl" style="color:#38BDF8;">100%</span></h2>
-    <div class="range-wrap">
-      <span style="font-size:0.8rem;color:#94A3B8;">20%</span>
-      <input type="range" id="briSlider" min="20" max="100" step="5" value="100" oninput="document.getElementById('briLbl').textContent=this.value+'%'" onchange="setBrightness(this.value/100)" />
-      <span style="font-size:0.8rem;color:#94A3B8;">100%</span>
+  <div class="tab-panel" id="tab-alerts">
+    <div class="card">
+      <h2>Recent Alerts &amp; Security Events <button class="mini-btn btn-muted" onclick="loadLogs()">Refresh</button></h2>
+      <div id="alertList"><div class="list-sub">No recent alerts.</div></div>
     </div>
-    <div class="btn-row" style="margin-top:10px;">
-      <button class="btn-muted" onclick="setTheme('auto')">Auto</button>
-      <button class="btn-muted" onclick="setTheme('day')">Day</button>
-      <button class="btn-muted" onclick="setTheme('evening')">Evening</button>
-      <button class="btn-muted" onclick="setTheme('night')">Night</button>
-      <button class="btn-muted" onclick="setTheme('oled')">OLED</button>
-    </div>
-    <div class="btn-row" style="margin-top:8px;">
-      <button class="btn-muted" onclick="toggleTimeFmt()">Toggle 12h / 24h</button>
-      <button class="btn-green" onclick="toggleMap()">Flight Map</button>
-      <button class="btn-amber" onclick="toggleSky()">Sky Dome</button>
+    <div class="card">
+      <h2>Dashboard Log (Last 40 Lines)</h2>
+      <div class="log-box" id="logBox">Loading...</div>
     </div>
   </div>
 
-  <div class="card">
-    <h2>Countdown Timer <span id="tmrLbl" style="color:#FBBF24;"></span></h2>
-    <div class="btn-row">
-      <button onclick="setTimer(60)">1m</button>
-      <button onclick="setTimer(300)">5m</button>
-      <button onclick="setTimer(600)">10m</button>
-      <button onclick="setTimer(900)">15m</button>
-      <button onclick="setTimer(1800)">30m</button>
-    </div>
-    <div class="btn-row" style="margin-top:8px;">
-      <input type="number" id="customMin" min="1" max="180" placeholder="Custom mins" />
-      <button onclick="setCustomTimer()">Start</button>
-      <button class="btn-red" onclick="cancelTimer()">Cancel</button>
-    </div>
-  </div>
-
-  <div class="card">
-    <h2>Server Apps</h2>
-    <div class="links-grid">
-      <a class="link-btn" id="lnkFb" target="_blank">FileBrowser (:8080)</a>
-      <a class="link-btn" id="lnkCp" target="_blank">Copyparty (:3923)</a>
-      <a class="link-btn" id="lnkAg" target="_blank">AdGuard Home (:8081)</a>
-      <a class="link-btn" id="lnkCk" target="_blank">Cockpit HUD (:9090)</a>
+  <div class="tab-panel" id="tab-cfg">
+    <div class="card">
+      <h2>Live Dashboard Settings</h2>
+      <div class="field-row"><label>Location Name</label><input type="text" id="cfgLoc" /></div>
+      <div class="field-row"><label>Temperature Unit</label><select id="cfgUnit"><option value="C">Celsius (C)</option><option value="F">Fahrenheit (F)</option></select></div>
+      <div class="field-row"><label>Theme Mode</label><select id="cfgTheme"><option value="auto">Auto</option><option value="day">Day</option><option value="evening">Evening</option><option value="night">Night</option><option value="oled">OLED</option></select></div>
+      <div class="field-row"><label>Main Slide Cycle (sec)</label><input type="number" id="cfgCycle" min="15" max="3600" /></div>
+      <div class="field-row"><label>Extra Slide Duration (sec)</label><input type="number" id="cfgExtra" min="5" max="300" /></div>
+      <div class="field-row"><label>Photo Interval (sec)</label><input type="number" id="cfgPhoto" min="4" max="600" /></div>
+      <div class="field-row"><label>Night Start Hour (0-23)</label><input type="number" id="cfgNStart" min="0" max="23" /></div>
+      <div class="field-row"><label>Night End Hour (0-23)</label><input type="number" id="cfgNEnd" min="0" max="23" /></div>
+      <div class="field-row"><label>24-Hour Clock</label><input type="checkbox" id="cfg24h" /></div>
+      <div class="field-row"><label>Minimal Night Clock Screen</label><input type="checkbox" id="cfgMinNight" /></div>
+      <div class="btn-row" style="margin-top:10px;">
+        <button class="btn-green" onclick="saveConfig()">Save &amp; Apply</button>
+        <button class="btn-muted" onclick="loadConfig()">Reload</button>
+      </div>
     </div>
   </div>
 
   <div id="toast"></div>
 
 <script>
-  const token = "{token}";
+  const token = {js_token};
   const host = window.location.hostname || "192.168.1.100";
   document.getElementById("lnkFb").href = "http://" + host + ":8080/";
   document.getElementById("lnkCp").href = "http://" + host + ":3923/";
@@ -2337,6 +2833,9 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
   document.getElementById("lnkCk").href = "https://" + host + ":9090/";
 
   let toastT = null;
+  function esc(s) {{
+    return String(s || "").replace(/[&<>"']/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[c]));
+  }}
   function showToast(msg) {{
     const el = document.getElementById("toast");
     el.textContent = msg;
@@ -2344,20 +2843,34 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
     clearTimeout(toastT);
     toastT = setTimeout(() => el.classList.remove("show"), 2200);
   }}
-  function postApi(endpoint, data) {{
-    fetch("/api/" + endpoint + "?token=" + encodeURIComponent(token), {{
+  function apiUrl(path) {{
+    return "/api/" + path + "?token=" + encodeURIComponent(token);
+  }}
+  function postApi(endpoint, data, onDone) {{
+    fetch(apiUrl(endpoint), {{
       method: "POST",
-      headers: {{"Content-Type": "application/json"}},
+      headers: {{"Content-Type": "application/json", "X-Dash-Token": token}},
       body: JSON.stringify(data || {{}})
     }}).then(r => r.json()).then(res => {{
       showToast(res.status || res.error || "Done");
       setTimeout(refreshStatus, 350);
+      if (onDone) onDone(res);
     }}).catch(() => showToast("Connection error"));
+  }}
+  function switchTab(name) {{
+    ["ctrl", "events", "alerts", "cfg"].forEach(t => {{
+      document.getElementById("tab-" + t).classList.toggle("active", t === name);
+      document.getElementById("tb-" + t).classList.toggle("active", t === name);
+    }});
+    if (name === "events") loadEvents();
+    if (name === "alerts") loadLogs();
+    if (name === "cfg") loadConfig();
   }}
   function sendMsg() {{
     const val = document.getElementById("msgText").value.trim();
     const dur = parseInt(document.getElementById("msgDur").value || "60", 10);
-    if (val) postApi("message", {{text: val, duration: dur}});
+    const prio = document.getElementById("msgPrio").value || "info";
+    if (val) postApi("message", {{text: val, duration: dur, priority: prio}});
   }}
   function clearMsg() {{ postApi("message/clear", {{}}); }}
   function setPage(n) {{ postApi("page", {{page: n}}); }}
@@ -2367,6 +2880,7 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
   function toggleMap() {{ postApi("flights/toggle", {{}}); }}
   function toggleSky() {{ postApi("sky/toggle", {{}}); }}
   function toggleTimeFmt() {{ postApi("time_format", {{}}); }}
+  function toggleNightSleep() {{ postApi("night_sleep", {{}}); }}
   function setTheme(t) {{ postApi("theme", {{theme: t}}); }}
   function setTimer(secs) {{ postApi("timer", {{seconds: secs}}); }}
   function setCustomTimer() {{
@@ -2376,12 +2890,97 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
   function cancelTimer() {{ postApi("timer/cancel", {{}}); }}
   function setBrightness(b) {{ postApi("brightness", {{level: b}}); }}
 
+  function loadEvents() {{
+    fetch(apiUrl("events")).then(r => r.json()).then(d => {{
+      const list = d.events || [];
+      document.getElementById("evCount").textContent = list.length;
+      const box = document.getElementById("evList");
+      if (!list.length) {{
+        box.innerHTML = '<div class="list-sub">No events saved yet.</div>';
+        return;
+      }}
+      box.innerHTML = list.map((ev, idx) =>
+        '<div class="list-item"><div class="list-main"><div class="list-title">' + esc(ev.title) +
+        '</div><div class="list-sub">' + esc(ev.date) + '</div></div>' +
+        '<button class="mini-btn btn-red" onclick="deleteEvent(' + idx + ')">Delete</button></div>'
+      ).join("");
+    }}).catch(() => {{}});
+  }}
+  function addEvent() {{
+    const title = document.getElementById("evTitle").value.trim();
+    const date = document.getElementById("evDate").value.trim();
+    if (!title || !date) {{ showToast("Enter title & date"); return; }}
+    postApi("events/add", {{title, date}}, () => {{
+      document.getElementById("evTitle").value = "";
+      loadEvents();
+    }});
+  }}
+  function deleteEvent(idx) {{
+    postApi("events/delete", {{index: idx}}, () => loadEvents());
+  }}
+
+  function loadLogs() {{
+    fetch(apiUrl("logs")).then(r => r.json()).then(d => {{
+      const alerts = d.alerts || [];
+      const alBox = document.getElementById("alertList");
+      if (!alerts.length) {{
+        alBox.innerHTML = '<div class="list-sub">No recent alerts recorded.</div>';
+      }} else {{
+        alBox.innerHTML = alerts.map(a => {{
+          const cls = a.priority === "urgent" ? "pill-err" : (a.priority === "warn" ? "pill-warn" : "pill-ok");
+          return '<div class="list-item"><div class="list-main"><div class="list-title">' + esc(a.message) +
+            '</div><div class="list-sub">' + esc(a.ts) + '</div></div><span class="pill ' + cls + '">' + esc(a.kind) + '</span></div>';
+        }}).join("");
+      }}
+      document.getElementById("logBox").textContent = (d.lines || []).join("\\n") || "(log empty)";
+    }}).catch(() => {{}});
+  }}
+
+  function loadConfig() {{
+    fetch(apiUrl("config")).then(r => r.json()).then(d => {{
+      const c = d.config || {{}};
+      const nm = c.night_mode || {{}};
+      const sl = c.slideshow || {{}};
+      document.getElementById("cfgLoc").value = c.location_name || "";
+      document.getElementById("cfgUnit").value = c.temperature_unit || "C";
+      document.getElementById("cfgTheme").value = c.theme || "auto";
+      document.getElementById("cfgCycle").value = c.page_cycle_seconds || 180;
+      document.getElementById("cfgExtra").value = c.extra_page_display_seconds || 15;
+      document.getElementById("cfgPhoto").value = sl.interval_seconds || 15;
+      document.getElementById("cfgNStart").value = nm.start_hour != null ? nm.start_hour : 23;
+      document.getElementById("cfgNEnd").value = nm.end_hour != null ? nm.end_hour : 6;
+      document.getElementById("cfg24h").checked = !!c.time_format_24h;
+      document.getElementById("cfgMinNight").checked = !!nm.minimal_clock_screen;
+    }}).catch(() => {{}});
+  }}
+  function saveConfig() {{
+    const payload = {{
+      location_name: document.getElementById("cfgLoc").value.trim(),
+      temperature_unit: document.getElementById("cfgUnit").value,
+      theme: document.getElementById("cfgTheme").value,
+      page_cycle_seconds: parseInt(document.getElementById("cfgCycle").value || "180", 10),
+      extra_page_display_seconds: parseInt(document.getElementById("cfgExtra").value || "15", 10),
+      time_format_24h: document.getElementById("cfg24h").checked,
+      slideshow: {{ interval_seconds: parseInt(document.getElementById("cfgPhoto").value || "15", 10) }},
+      night_mode: {{
+        start_hour: parseInt(document.getElementById("cfgNStart").value || "23", 10),
+        end_hour: parseInt(document.getElementById("cfgNEnd").value || "6", 10),
+        minimal_clock_screen: document.getElementById("cfgMinNight").checked
+      }}
+    }};
+    postApi("config", payload);
+  }}
+
   function refreshStatus() {{
-    fetch("/api/status?token=" + encodeURIComponent(token))
+    fetch(apiUrl("status"))
       .then(r => r.json())
       .then(d => {{
         const s = d.system || {{}};
         const w = d.weather || {{}};
+        const hp = document.getElementById("pHealth");
+        hp.textContent = "Health " + (d.health_score != null ? d.health_score : "--") + "/100";
+        hp.className = "health-pill" + (d.health_grade === "CRITICAL" ? " health-crit" : (d.health_grade === "WARN" ? " health-warn" : ""));
+
         document.getElementById("pSlide").textContent = "Slide: " + d.active_page_name + (d.rotation_paused ? " [PAUSED]" : "");
         const pSec = document.getElementById("pSec");
         pSec.textContent = s.security_armed ? "Sec Cam: ARMED" : ("Sec Cam: Standby (" + (s.security_events || 0) + ")");
@@ -2410,6 +3009,7 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
         }}
         document.getElementById("rotState").textContent = d.rotation_paused ? "PAUSED" : "AUTO";
         document.getElementById("btnPause").textContent = d.rotation_paused ? "Resume" : "Pause";
+        document.getElementById("btnSleep").textContent = d.night_sleep ? "Wake Screen" : "Night Clock";
         const briPct = Math.round((d.brightness || 1.0) * 100);
         document.getElementById("briSlider").value = briPct;
         document.getElementById("briLbl").textContent = briPct + "%";
@@ -2425,7 +3025,7 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
         const svcs = s.services || {{}};
         row.innerHTML = Object.keys(svcs).map(k => {{
           const ok = svcs[k];
-          return '<span class="svc-chip ' + (ok ? 'svc-on' : 'svc-off') + '">' + k + ' ' + (ok ? 'OK' : 'DOWN') + '</span>';
+          return '<span class="svc-chip ' + (ok ? 'svc-on' : 'svc-off') + '">' + esc(k) + ' ' + (ok ? 'OK' : 'DOWN') + '</span>';
         }}).join("");
       }}).catch(() => {{}});
   }}
@@ -2435,43 +3035,110 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
 </body>
 </html>
 """
+        raw_html = html.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw_html)))
         self.end_headers()
-        self.wfile.write(html.encode("utf-8"))
+        self.wfile.write(raw_html)
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        params = urllib.parse.parse_qs(parsed.query)
-        token = params.get("token", [""])[0]
-
-        expected_token = CONFIG["phone_control"].get("token", "CHANGE_ME_TOKEN")
-        if token != expected_token:
-            self.send_response(401)
-            self.end_headers()
-            self.wfile.write(b'{"error": "Unauthorized"}')
+        authed, _ = self._check_auth(parsed)
+        if not authed:
+            self._send_json({"error": "Unauthorized"}, status=401)
             return
 
-        content_length = int(self.headers.get("Content-Length", 0))
+        content_length = min(65536, max(0, int(self.headers.get("Content-Length", 0))))
         body = self.rfile.read(content_length)
         data = {}
         if body:
             try:
                 data = json.loads(body.decode("utf-8"))
-            except: pass
+            except Exception:
+                data = {}
 
-        endpoint = parsed.path.replace("/api/", "")
+        endpoint = parsed.path.replace("/api/", "", 1)
 
+        if endpoint == "config":
+            ok, msg = apply_config_patch(data)
+            if ok:
+                with STATE.lock:
+                    STATE.config_reload_req = True
+                self._send_json({"status": msg})
+            else:
+                self._send_json({"error": msg}, status=400)
+            return
+
+        if endpoint == "events/add":
+            title = safe_tcl(str(data.get("title", "")).strip())[:60]
+            date_s = str(data.get("date", "")).strip()
+            try:
+                datetime.datetime.strptime(date_s, "%Y-%m-%d")
+            except ValueError:
+                self._send_json({"error": "Date must be YYYY-MM-DD"}, status=400)
+                return
+            if not title:
+                self._send_json({"error": "Title required"}, status=400)
+                return
+            evs = load_raw_events()
+            evs.append({"title": title, "date": date_s})
+            evs.sort(key=lambda x: x.get("date", ""))
+            if save_raw_events(evs):
+                refresh_events_state()
+                self._send_json({"status": f"Added event: {title}", "count": len(evs)})
+            else:
+                self._send_json({"error": "Failed to save event"}, status=500)
+            return
+
+        if endpoint == "events/delete":
+            try:
+                idx = int(data.get("index", -1))
+            except (TypeError, ValueError):
+                idx = -1
+            evs = load_raw_events()
+            if 0 <= idx < len(evs):
+                removed = evs.pop(idx)
+                if save_raw_events(evs):
+                    refresh_events_state()
+                    self._send_json({"status": f"Deleted: {removed.get('title', 'event')}", "count": len(evs)})
+                else:
+                    self._send_json({"error": "Failed to save events"}, status=500)
+            else:
+                self._send_json({"error": "Invalid event index"}, status=400)
+            return
+
+        if endpoint == "alert/security":
+            msg = safe_tcl(str(data.get("message", "Security motion detected")).strip())[:160]
+            kind = safe_tcl(str(data.get("kind", "SECURITY")).strip().upper())[:20] or "SECURITY"
+            prio = str(data.get("priority", "urgent")).lower()
+            if prio not in ("info", "warn", "urgent"):
+                prio = "urgent"
+            dur = max(10, min(600, int(data.get("duration", 60))))
+            with STATE.lock:
+                STATE.user_message = f"{kind}: {msg}"
+                STATE.user_message_priority = prio
+                STATE.user_message_until = time.time() + dur
+            record_alert_event(kind, msg, prio)
+            self._send_json({"status": f"Alert displayed ({dur}s)"})
+            return
+
+        pending_brightness = None
         with STATE.lock:
             if endpoint == "message":
-                text = safe_tcl(data.get("text", ""))
+                text = safe_tcl(str(data.get("text", "")).strip())[:160]
                 dur = max(5, min(3600, int(data.get("duration", 60))))
+                prio = str(data.get("priority", "info")).lower()
+                if prio not in ("info", "warn", "urgent"):
+                    prio = "info"
                 STATE.user_message = text
+                STATE.user_message_priority = prio
                 STATE.user_message_until = time.time() + dur
                 resp = {"status": f"Banner displayed for {dur}s"}
             elif endpoint == "message/clear":
                 STATE.user_message = None
                 STATE.user_message_until = 0
+                STATE.user_message_priority = "info"
                 resp = {"status": "Banner cleared"}
             elif endpoint == "page":
                 p = max(0, min(6, int(data.get("page", 0))))
@@ -2489,6 +3156,13 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
                     resp = {"status": f"Theme set to {th.upper()}"}
                 else:
                     resp = {"error": "Invalid theme"}
+            elif endpoint == "night_sleep":
+                if "enabled" in data:
+                    STATE.night_sleep_toggle_req = bool(data["enabled"])
+                    resp = {"status": "Night Clock ON" if data["enabled"] else "Night Clock OFF"}
+                else:
+                    STATE.night_sleep_toggle_req = "toggle"
+                    resp = {"status": "Toggled Night Clock"}
             elif endpoint == "time_format":
                 STATE.time_fmt_toggle_req = True
                 resp = {"status": "Toggled 12h/24h format"}
@@ -2517,16 +3191,20 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
                 STATE.timer_is_ringing = False
                 resp = {"status": "Timer canceled"}
             elif endpoint == "brightness":
-                lvl = float(data.get("level", 1.0))
-                set_screen_brightness(lvl)
-                resp = {"status": f"Brightness set to {lvl}"}
+                lvl = max(0.2, min(1.0, float(data.get("level", 1.0))))
+                STATE.brightness_level = round(lvl, 2)
+                pending_brightness = lvl
+                resp = {"status": f"Brightness set to {int(round(lvl * 100))}%"}
             else:
                 resp = {"error": "Unknown endpoint"}
 
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(json.dumps(resp).encode("utf-8"))
+        if pending_brightness is not None:
+            threading.Thread(target=set_screen_brightness, args=(pending_brightness,), daemon=True).start()
+
+        if endpoint == "message" and data.get("text"):
+            record_alert_event("BANNER", str(data.get("text"))[:140], str(data.get("priority", "info")))
+
+        self._send_json(resp)
 
 def start_phone_server():
     port = CONFIG["phone_control"].get("port", 8765)
@@ -2830,10 +3508,13 @@ class DashboardApp:
         root.bind("<S>", lambda e: self.toggle_sky_dome())
         root.bind("<p>", lambda e: self.toggle_server_photos())
         root.bind("<P>", lambda e: self.toggle_server_photos())
-        root.bind("<KeyPress-1>", lambda e: self.select_sky_pass(0))
-        root.bind("<KeyPress-2>", lambda e: self.select_sky_pass(1))
-        root.bind("<KeyPress-3>", lambda e: self.select_sky_pass(2))
-        root.bind("<Key>", lambda e: self.on_any_keypress())
+        root.bind("<d>", lambda e: self.toggle_night_sleep())
+        root.bind("<D>", lambda e: self.toggle_night_sleep())
+        root.bind("<r>", lambda e: self.reload_live_config(from_disk=True))
+        root.bind("<R>", lambda e: self.reload_live_config(from_disk=True))
+        for num_i in range(1, 8):
+            root.bind(f"<KeyPress-{num_i}>", lambda e, n=num_i: self._on_num_key(n))
+        root.bind("<Key>", lambda e: self.on_any_keypress(e))
 
         threading.Thread(target=weather_worker, daemon=True).start()
         threading.Thread(target=news_worker, daemon=True).start()
@@ -2876,6 +3557,7 @@ class DashboardApp:
         self._server_photo_path = None
         self._photos_toggle_box = None
         self._rot_cursor = 0
+        self._p4_ev_sig = None
 
         self.update_clock()
         self.update_weather_display()
@@ -2991,8 +3673,8 @@ class DashboardApp:
 
         # 4. Key Hints
         self.hint_bar = tk.Label(
-            self.root, text="[<-/->] Slide  [Space] Pause  [N] Next Photo  [P] Photos  [S] Sky  [M] Flight  [T] Theme  [B] Night  [F] 12/24h  [Esc] Exit",
-            font=("DejaVu Sans", 9), bg="#1E293B", fg="#E2E8F0"
+            self.root, text="[<-/->] [1-7] Slide  [Space] Pause  [N] Photo  [P] Gallery  [S] Sky  [M] Flight  [T] Theme  [D] Night Clock  [R] Reload  [Esc] Exit",
+            font=("DejaVu Sans", 8), bg="#1E293B", fg="#E2E8F0"
         )
 
         # 5. Timer Modal
@@ -3001,6 +3683,18 @@ class DashboardApp:
         self.lbl_timer_title.pack(pady=(12, 4))
         self.lbl_timer_digits = tk.Label(self.timer_overlay, text="00:00", font=("DejaVu Sans", 48, "bold"), fg="#F8FAFC", bg="#0F172A")
         self.lbl_timer_digits.pack(pady=4)
+
+        # 6. Simplified Night Sleep Overlay (Clock + Temperature only, OLED black, burn-in shifted)
+        self.night_sleep_overlay = tk.Frame(self.root, bg="#000000", width=self.screen_w, height=self.screen_h)
+        self.night_sleep_box = tk.Frame(self.night_sleep_overlay, bg="#000000")
+        self.night_sleep_box.place(relx=0.5, rely=0.46, anchor="center")
+        self.lbl_sleep_time = tk.Label(self.night_sleep_box, text="00:00", font=("DejaVu Sans", 96, "bold"), bg="#000000", fg="#D97706")
+        self.lbl_sleep_time.pack()
+        self.lbl_sleep_temp = tk.Label(self.night_sleep_box, text="--\u00b0C  \u2022  Night Mode", font=("DejaVu Sans", 22, "bold"), bg="#000000", fg="#94A3B8")
+        self.lbl_sleep_temp.pack(pady=(6, 4))
+        self.lbl_sleep_sub = tk.Label(self.night_sleep_box, text="Press any key or use Phone Remote to wake", font=("DejaVu Sans", 10), bg="#000000", fg="#475569")
+        self.lbl_sleep_sub.pack(pady=(8, 0))
+        self.night_sleep_overlay.bind("<Button-1>", lambda e: self.set_night_sleep(False))
 
     def build_clock_card(self):
         self.card_clock = tk.Frame(self.sidebar_frame, bg=self.theme["card_bg"], bd=1, highlightbackground=self.theme["card_border"], highlightthickness=1)
@@ -3309,9 +4003,13 @@ class DashboardApp:
         self.card_hist = tk.Frame(self.page_system, bg=self.theme["card_bg"], bd=1, highlightbackground=self.theme["card_border"], highlightthickness=1)
         self.card_hist.place(x=14, y=304, width=self.screen_w - 28, height=148)
         self._themed_cards.append(self.card_hist)
-        t_hist = tk.Label(self.card_hist, text="RESOURCE HISTORY  (CYAN: CPU  \u2022  GREEN: RAM  \u2022  AMBER: NET)", font=("DejaVu Sans", 10, "bold"), bg=self.theme["card_bg"], fg=self.theme["accent"])
-        t_hist.pack(anchor="w", padx=12, pady=4)
+        hist_hdr = tk.Frame(self.card_hist, bg=self.theme["card_bg"])
+        hist_hdr.pack(fill=tk.X, padx=12, pady=(4, 0))
+        t_hist = tk.Label(hist_hdr, text="RESOURCE HISTORY  (CYAN: CPU  \u2022  GREEN: RAM  \u2022  AMBER: NET)", font=("DejaVu Sans", 10, "bold"), bg=self.theme["card_bg"], fg=self.theme["accent"])
+        t_hist.pack(side=tk.LEFT)
         self._themed_titles.append(t_hist)
+        self.lbl_sys_health = tk.Label(hist_hdr, text="HEALTH 100/100  OPTIMAL", font=("DejaVu Sans", 9, "bold"), bg="#06281E", fg="#34D399", padx=8, pady=1)
+        self.lbl_sys_health.pack(side=tk.RIGHT)
 
         self.sys_sparkline = tk.Canvas(self.card_hist, width=self.screen_w - 60, height=110, bg=self.theme["card_bg"], highlightthickness=0)
         self.sys_sparkline.pack(fill=tk.BOTH, expand=True, padx=8, pady=2)
@@ -3410,6 +4108,9 @@ class DashboardApp:
         req_page = None
         req_theme = None
         req_time_fmt = False
+        req_night_sleep = None
+        req_cfg_reload = False
+        active_msg_prio = "info"
         with STATE.lock:
             if STATE.flight_map_toggle_req:
                 toggle_map = True
@@ -3429,15 +4130,25 @@ class DashboardApp:
             if STATE.time_fmt_toggle_req:
                 req_time_fmt = True
                 STATE.time_fmt_toggle_req = False
+            if STATE.night_sleep_toggle_req is not None:
+                req_night_sleep = STATE.night_sleep_toggle_req
+                STATE.night_sleep_toggle_req = None
+            if STATE.config_reload_req:
+                req_cfg_reload = True
+                STATE.config_reload_req = False
             active_msg = None
             flight_hdr = None
             sec_armed = bool(STATE.system.get("security_armed", False))
             if STATE.user_message and time.time() < STATE.user_message_until:
-                active_msg = safe_tcl(f"MESSAGE: {STATE.user_message}")
+                active_msg_prio = STATE.user_message_priority or "info"
+                prefix = "ALERT" if active_msg_prio == "urgent" else ("WARN" if active_msg_prio == "warn" else "MESSAGE")
+                active_msg = safe_tcl(f"{prefix}: {STATE.user_message}")
             elif STATE.alerts:
+                active_msg_prio = "urgent"
                 active_msg = safe_tcl("  |  ".join(STATE.alerts))
             elif STATE.health_warning:
-                active_msg = safe_tcl(f"ALERT: {STATE.health_warning}")
+                active_msg_prio = "warn"
+                active_msg = safe_tcl(f"HEALTH ALERT: {STATE.health_warning}")
             elif STATE.flights and STATE.active_page != 5:
                 fl = STATE.flights[0]
                 code = fl.get("iata") or fl["callsign"]
@@ -3446,8 +4157,15 @@ class DashboardApp:
                     rt = f" ({fl['orig_code']}\u2192{fl['dst_code']})"
                 flight_hdr = safe_tcl(f"\u2708 {code}{rt}  \u2022  {fl['dist_km']} km {fl['compass']}  \u2022  {fl['alt_ft']:,} ft")
 
+        if req_cfg_reload:
+            self.reload_live_config(from_disk=False)
         if req_time_fmt:
             self.toggle_12_24h()
+        if req_night_sleep is not None:
+            if req_night_sleep == "toggle":
+                self.toggle_night_sleep()
+            else:
+                self.set_night_sleep(bool(req_night_sleep))
         if req_theme is not None:
             CONFIG["theme"] = req_theme
             if req_theme == "auto":
@@ -3459,19 +4177,33 @@ class DashboardApp:
                 if req_theme == "night":
                     set_screen_brightness(CONFIG["night_mode"].get("brightness_night", 0.5))
         if req_page is not None:
+            self.set_night_sleep(False)
             self.last_page_change = time.time()
             self._flight_auto_active = False
             if req_page == 5:
                 self.flight_map_dismissed_hexes.clear()
             self.set_page(req_page)
         if toggle_map:
+            self.set_night_sleep(False)
             self.toggle_flight_map()
         if toggle_sky:
+            self.set_night_sleep(False)
             self.toggle_sky_dome()
         if cycle_sky:
             passes = STATE.space.get("passes") or []
             nxt = (self._sky_pinned_idx + 1) % max(1, len(passes[:3]))
             self.select_sky_pass(nxt)
+
+        if STATE.night_sleep_active:
+            sleep_clock = t_str if is_24h else f"{t_str} {now.strftime('%p')}"
+            with STATE.lock:
+                w_tmp = STATE.weather.get("temp", "--")
+                w_cnd = STATE.weather.get("cond", "Night Mode")
+                h_sc = STATE.health_score
+                sec_a = bool(STATE.system.get("security_armed", False))
+            self.lbl_sleep_time.config(text=sleep_clock)
+            sec_tag = "  \u2022  SEC ARMED" if sec_a else ""
+            self.lbl_sleep_temp.config(text=safe_tcl(f"{w_tmp}  \u2022  {w_cnd}  \u2022  Health {h_sc}/100{sec_tag}"))
 
         if sec_armed:
             self.lbl_sec_pill.config(text="\u25cf SEC ARMED", bg="#DC2626", fg="#FFFFFF")
@@ -3483,7 +4215,12 @@ class DashboardApp:
 
         hdr_bg = "#070C16"
         if active_msg:
-            hdr_bg = "#991B1B" if "ALERT" in active_msg else "#0284C7"
+            if active_msg_prio == "urgent" or "ALERT" in active_msg:
+                hdr_bg = "#991B1B"
+            elif active_msg_prio == "warn":
+                hdr_bg = "#B45309"
+            else:
+                hdr_bg = "#0284C7"
             self.lbl_alert_banner.config(text=active_msg, bg=hdr_bg, fg="#FFFFFF")
         elif flight_hdr:
             self.lbl_alert_banner.config(text=flight_hdr, bg=hdr_bg, fg="#38BDF8")
@@ -3592,14 +4329,24 @@ class DashboardApp:
                 self.lbl_event_sub.config(text=safe_tcl(f"Next: {events[1]['title']} ({events[1]['badge']})"))
             else:
                 self.lbl_event_sub.config(text="")
+        else:
+            self.lbl_event_title.config(text="No upcoming events")
+            self.lbl_event_badge.config(text="CLEAR")
+            self.lbl_event_sub.config(text="Add via Phone Remote -> Events")
 
-        for widget in self.p4_ev_container.winfo_children():
-            widget.destroy()
-        for ev in events[:4]:
-            row = tk.Frame(self.p4_ev_container, bg=self.theme["card_bg"])
-            row.pack(fill=tk.X, pady=2)
-            tk.Label(row, text=safe_tcl(ev["badge"]), font=("DejaVu Sans", 10, "bold"), bg="#0284C7", fg="white", padx=6).pack(side=tk.LEFT)
-            tk.Label(row, text=safe_tcl(f" {ev['title']}"), font=("DejaVu Sans", 11), bg=self.theme["card_bg"], fg=self.theme["fg"]).pack(side=tk.LEFT)
+        ev_sig = (self.current_theme_name, tuple((e.get("badge"), e.get("title")) for e in events[:4]))
+        if ev_sig != self._p4_ev_sig:
+            self._p4_ev_sig = ev_sig
+            for widget in self.p4_ev_container.winfo_children():
+                widget.destroy()
+            if events:
+                for ev in events[:4]:
+                    row = tk.Frame(self.p4_ev_container, bg=self.theme["card_bg"])
+                    row.pack(fill=tk.X, pady=2)
+                    tk.Label(row, text=safe_tcl(ev["badge"]), font=("DejaVu Sans", 10, "bold"), bg="#0284C7", fg="white", padx=6).pack(side=tk.LEFT)
+                    tk.Label(row, text=safe_tcl(f" {ev['title']}"), font=("DejaVu Sans", 11), bg=self.theme["card_bg"], fg=self.theme["fg"]).pack(side=tk.LEFT)
+            else:
+                tk.Label(self.p4_ev_container, text="No upcoming events. Add from Phone Remote.", font=("DejaVu Sans", 10), bg=self.theme["card_bg"], fg=self.theme["fg_sub"]).pack(anchor="w", pady=6)
 
         with STATE.lock:
             fin = dict(STATE.finance)
@@ -4429,6 +5176,15 @@ class DashboardApp:
     def update_system_page_ui(self):
         with STATE.lock:
             s = dict(STATE.system)
+            h_score = STATE.health_score
+            h_grade = STATE.health_grade
+
+        if h_grade == "CRITICAL":
+            self.lbl_sys_health.config(text=f"HEALTH {h_score}/100  CRITICAL", bg="#3B0D0C", fg="#FCA5A5")
+        elif h_grade == "WARN":
+            self.lbl_sys_health.config(text=f"HEALTH {h_score}/100  WARN", bg="#3A2207", fg="#FBBF24")
+        else:
+            self.lbl_sys_health.config(text=f"HEALTH {h_score}/100  OPTIMAL", bg="#06281E", fg="#34D399")
 
         cpu_p = s["cpu_percent"]
         cpu_t = s["cpu_temp"]
@@ -4801,12 +5557,56 @@ class DashboardApp:
         with STATE.lock:
             STATE.skip_photo_requested = True
 
+    def _on_num_key(self, num_1_to_7):
+        if STATE.active_page == 4 and num_1_to_7 in (1, 2, 3):
+            self.select_sky_pass(num_1_to_7 - 1)
+            return
+        self.set_night_sleep(False)
+        self.last_page_change = time.time()
+        self._flight_auto_active = False
+        target = num_1_to_7 - 1
+        if target == 5:
+            self.flight_map_dismissed_hexes.clear()
+        self.set_page(target)
+
+    def set_night_sleep(self, enabled):
+        want = bool(enabled)
+        with STATE.lock:
+            STATE.night_sleep_active = want
+        if want:
+            self.night_sleep_overlay.place(x=0, y=0, width=self.screen_w, height=self.screen_h)
+            self.night_sleep_overlay.lift()
+            set_screen_brightness(CONFIG.get("night_mode", {}).get("brightness_night", 0.5))
+        else:
+            self.night_sleep_overlay.place_forget()
+
+    def toggle_night_sleep(self):
+        with STATE.lock:
+            cur = STATE.night_sleep_active
+        self.set_night_sleep(not cur)
+
+    def reload_live_config(self, from_disk=True):
+        if from_disk:
+            fresh = load_config()
+            with CONFIG_LOCK:
+                CONFIG.clear()
+                CONFIG.update(fresh)
+        refresh_events_state()
+        self.lbl_location.config(text=safe_tcl(f"LOCATION: {CONFIG.get('location_name', 'Chennai')}"))
+        pref = str(CONFIG.get("theme", "auto")).lower()
+        if pref in ("day", "evening", "night", "oled"):
+            STATE.night_mode_active = (pref == "night")
+            self.apply_theme(pref)
+        else:
+            STATE.night_mode_active = False
+            self._apply_auto_theme_now()
+        self._p4_ev_sig = None
+        log_msg("Reloaded live dashboard config & events")
+
     def toggle_12_24h(self):
-        CONFIG["time_format_24h"] = not CONFIG.get("time_format_24h", False)
-        try:
-            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-                json.dump(CONFIG, f, indent=2)
-        except: pass
+        with CONFIG_LOCK:
+            CONFIG["time_format_24h"] = not CONFIG.get("time_format_24h", False)
+        save_config_atomic(CONFIG)
 
     def toggle_key_hints(self):
         self.key_hints_visible = not self.key_hints_visible
@@ -4816,8 +5616,13 @@ class DashboardApp:
         else:
             self.hint_bar.place_forget()
 
-    def on_any_keypress(self):
-        if STATE.night_mode_active:
+    def on_any_keypress(self, event=None):
+        ks = getattr(event, "keysym", "") if event is not None else ""
+        if STATE.night_sleep_active and ks.lower() not in ("d", "escape"):
+            self.set_night_sleep(False)
+            self._apply_auto_theme_now()
+            return
+        if STATE.night_mode_active and ks.lower() not in ("b", "t", "escape"):
             STATE.night_mode_active = False
             self.apply_theme("evening" if 17 <= datetime.datetime.now().hour < 23 else "day")
             set_screen_brightness(CONFIG["night_mode"]["brightness_day"])
@@ -4828,6 +5633,7 @@ class DashboardApp:
             self.apply_theme("night")
             set_screen_brightness(CONFIG["night_mode"]["brightness_night"])
         else:
+            self.set_night_sleep(False)
             self.apply_theme("day")
             set_screen_brightness(CONFIG["night_mode"]["brightness_day"])
 
@@ -4835,9 +5641,14 @@ class DashboardApp:
         self.burn_shift_x = random.choice([-2, 0, 2])
         self.burn_shift_y = random.choice([-2, 0, 2])
         self.sidebar_frame.place(x=self.burn_shift_x, y=self.burn_shift_y)
+        if STATE.night_sleep_active:
+            rx = 0.5 + random.choice([-0.03, -0.015, 0.0, 0.015, 0.03])
+            ry = 0.46 + random.choice([-0.04, -0.02, 0.0, 0.02, 0.04])
+            self.night_sleep_box.place(relx=rx, rely=ry, anchor="center")
         self.root.after(300000, self.update_burn_in_protection)
 
     def _on_dot_click(self, page_idx):
+        self.set_night_sleep(False)
         self.last_page_change = time.time()
         self._flight_auto_active = False
         if page_idx == 5:
@@ -4857,14 +5668,21 @@ class DashboardApp:
         n_cfg = CONFIG.get("night_mode", {})
         n_start = n_cfg.get("start_hour", 23)
         n_end = n_cfg.get("end_hour", 6)
-        is_night_time = (hour >= n_start or hour < n_end)
+        if n_start <= n_end:
+            is_night_time = (n_start <= hour < n_end)
+        else:
+            is_night_time = (hour >= n_start or hour < n_end)
         if is_night_time and n_cfg.get("enabled", True):
             self.apply_theme("night")
             set_screen_brightness(n_cfg.get("brightness_night", 0.5))
+            if n_cfg.get("minimal_clock_screen", False):
+                self.set_night_sleep(True)
         elif 17 <= hour < n_start:
+            self.set_night_sleep(False)
             self.apply_theme("evening")
             set_screen_brightness(n_cfg.get("brightness_evening", 0.85))
         else:
+            self.set_night_sleep(False)
             self.apply_theme("day")
             set_screen_brightness(n_cfg.get("brightness_day", 1.0))
 
@@ -4877,8 +5695,12 @@ class DashboardApp:
         self.root.after(600000, self.update_theme_and_brightness)
 
     def _retheme_descendants(self, widget, card_bg):
+        skip_set = {
+            getattr(self, "lbl_event_badge", None),
+            getattr(self, "lbl_sys_health", None),
+        }
         for child in widget.winfo_children():
-            if child in (getattr(self, "lbl_event_badge", None),):
+            if child in skip_set:
                 continue
             try:
                 child.config(bg=card_bg)
@@ -4990,9 +5812,25 @@ if __name__ == "__main__":
         log_msg("Another instance of newdash25.py is already running; exiting duplicate.")
         sys.exit(0)
 
-    os.environ["DISPLAY"] = ":0"
+    os.environ.setdefault("DISPLAY", ":0")
     log_msg(f"Starting newdash v{DASHBOARD_VERSION} dashboard application")
 
     root = tk.Tk()
     app = DashboardApp(root)
+
+    def _handle_term(signum, _frame):
+        log_msg(f"Received signal {signum}; shutting down cleanly")
+        try:
+            root.after(0, app.quit_app)
+        except Exception:
+            sys.exit(0)
+
+    for _sig_name in ("SIGTERM", "SIGINT"):
+        _sig = getattr(signal, _sig_name, None)
+        if _sig is not None:
+            try:
+                signal.signal(_sig, _handle_term)
+            except Exception:
+                pass
+
     root.mainloop()

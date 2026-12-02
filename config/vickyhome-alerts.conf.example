@@ -7,3 +7,8 @@ TELEGRAM_CHAT_ID=YOUR_NUMERIC_TELEGRAM_USER_ID
 
 ENABLE_SSH_ALERTS=1
 ENABLE_SUDO_ALERTS=1
+SSH_FAIL_THRESHOLD=3
+
+# Optional v1.5 wall dashboard urgent banner push on intrusion/sudo failures
+DASH_URL=http://127.0.0.1:8765
+DASH_TOKEN=
