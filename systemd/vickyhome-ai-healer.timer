@@ -1,0 +1,11 @@
+[Unit]
+Description=Run VickyHome Safe AI Auto-Healer every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=vickyhome-ai-healer.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,34 @@
+# VickyHome AI Auto-Healer configuration (/etc/vickyhome-ai-healer.conf)
+# Keep permissions 600 (root-only). Telegram alerts reuse /etc/vickyhome-tgbot.conf automatically.
+
+# 1 = Safe allowlisted auto-healing ON | 0 = Alert-only mode (no automatic actions)
+AUTO_HEAL=1
+
+# Free AI provider failover order (if all empty or rate-limited, offline Local SRE Engine still heals!)
+AI_PROVIDER_ORDER=gemini,groq,openrouter
+
+# 1) Google Gemini Free Tier - get free key: https://aistudio.google.com/apikey
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-2.5-flash
+
+# 2) Groq Free Tier - get free key: https://console.groq.com/keys
+GROQ_API_KEY=
+GROQ_MODEL=llama-3.3-70b-versatile
+
+# 3) OpenRouter Free Tier - get free key: https://openrouter.ai/keys
+OPENROUTER_API_KEY=
+OPENROUTER_MODEL=openrouter/free
+
+# Health thresholds (tuned for 992 MB RAM Lenovo S10e Atom server)
+MIN_AVAIL_RAM_MB=95
+MAX_SWAP_PCT=80
+WARN_DISK_PCT=85
+CRIT_DISK_PCT=92
+WARN_TEMP_C=82
+CRIT_TEMP_C=88
+MAX_LOAD_5M=3.5
+
+# Safety anti-loop limits
+ACTION_COOLDOWN_SEC=1800
+MAX_ACTIONS_PER_HOUR=4
+ALERT_COOLDOWN_SEC=1800

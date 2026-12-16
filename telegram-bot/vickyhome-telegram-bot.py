@@ -1172,6 +1172,7 @@ def cmd_help(_cfg):
         "/slide <1-7|name|next|prev|play|pause> - Switch or control slides\n"
         "/theme <auto|day|evening|night|oled> - Change display theme\n"
         "/celebrate <auto|newyear|christmas|diwali|pongal|tricolor|birthday|off> - Festival theme & fireworks\n"
+        "/heal [report|ai] - AI Auto-Healer status, history & live health audit\n"
         "/banner <text|clear> - Show banner (!prefix = urgent red)\n"
         "/brightness <20-100> - Adjust wall screen brightness\n"
         "/timer <mins|cancel> - Start/cancel wall countdown timer\n"
@@ -1369,6 +1370,61 @@ def cmd_celebrate(cfg, arg):
     return f"Dashboard error: {err}" if err else res.get("status", f"Celebration set to {mode}")
 
 
+def cmd_heal(cfg, arg=""):
+    sub = (arg or "").strip().lower()
+    healer_bin = "/usr/local/bin/vickyhome-ai-healer.py"
+    state_path = "/var/lib/vickyhome-ai-healer/state.json"
+
+    if sub in ("report", "history", "log", "logs"):
+        if os.path.isfile(state_path):
+            try:
+                with open(state_path, "r", encoding="utf-8") as f:
+                    st = json.load(f)
+                ts = st.get("last_check_ts", 0)
+                when = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") if ts else "never"
+                lines = [
+                    "🩺 VickyHome AI Auto-Healer Report",
+                    f"Last Check: {when} ({st.get('last_status', 'unknown')})",
+                    f"Last Brain: {st.get('last_provider', 'Local SRE Engine')}",
+                ]
+                hist = st.get("history") or []
+                if hist:
+                    lines.append("\nRecent Auto-Heal Events:")
+                    for h in hist[-6:]:
+                        acts = ", ".join(h.get("actions") or [])
+                        lines.append(f"• {h.get('ts')} [{h.get('severity')}] {h.get('summary')}" + (f" -> {acts}" if acts else ""))
+                else:
+                    lines.append("\nNo abnormalities recorded — server has stayed healthy!")
+                return "\n".join(lines)
+            except Exception as e:
+                return f"Could not read healer state: {e}"
+        return "AI Auto-Healer has not recorded a check yet. Run install_ai_healer.sh first."
+
+    if os.path.isfile(healer_bin):
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/python3", "-B", healer_bin, "--check-only"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                timeout=20,
+            )
+            out = (proc.stdout or "").strip()
+            if sub == "ai" and out:
+                ai_reply = ask_gemini(
+                    cfg,
+                    "Review this live home server health report and reply in 4 short bullet points "
+                    "(overall health, any risk, quick tip):\n" + out,
+                )
+                return out + "\n\n🤖 AI Summary:\n" + ai_reply
+            if out:
+                return out
+        except Exception as e:
+            return f"AI Healer check error: {e}"
+
+    return "AI Auto-Healer is not installed yet (/usr/local/bin/vickyhome-ai-healer.py)."
+
+
 def cmd_banner(cfg, arg):
     txt = (arg or "").strip()
     if not txt:
@@ -1475,6 +1531,7 @@ def build_dash_keyboard():
             [
                 {"text": "Sec ON", "callback_data": "sec:on"},
                 {"text": "Sec OFF", "callback_data": "sec:off"},
+                {"text": "🩺 AI Health", "callback_data": "heal:check"},
                 {"text": "🔄 Refresh", "callback_data": "dash:refresh"},
             ],
         ]
@@ -3071,6 +3128,8 @@ def handle_message(cfg, token, owner_chat_id, msg):
         reply = cmd_theme(cfg, rest)
     elif head == "/celebrate":
         reply = cmd_celebrate(cfg, rest)
+    elif head == "/heal":
+        reply = cmd_heal(cfg, rest)
     elif head == "/banner":
         reply = cmd_banner(cfg, rest)
     elif head == "/brightness":
@@ -3151,6 +3210,9 @@ def handle_callback_query(cfg, token, owner_chat_id, cbq):
         _, toast = SECURITY_MONITOR.arm(cfg, token, owner_chat_id)
     elif data == "sec:off":
         toast = SECURITY_MONITOR.disarm()
+    elif data == "heal:check":
+        panel = "heal"
+        toast = "AI Health checked"
     elif data.startswith("cin:"):
         panel = "cin"
         act = data[4:]
@@ -3167,6 +3229,8 @@ def handle_callback_query(cfg, token, owner_chat_id, cbq):
     if msg_id is not None:
         if panel == "cin":
             edit_message(token, owner_chat_id, msg_id, cmd_cinema(cfg, ""), reply_markup=build_cinema_keyboard())
+        elif panel == "heal":
+            edit_message(token, owner_chat_id, msg_id, cmd_heal(cfg, ""), reply_markup=build_dash_keyboard())
         else:
             edit_message(token, owner_chat_id, msg_id, cmd_dash(cfg), reply_markup=build_dash_keyboard())
 

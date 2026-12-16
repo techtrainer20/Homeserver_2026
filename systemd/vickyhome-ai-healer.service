@@ -1,0 +1,12 @@
+[Unit]
+Description=VickyHome Safe AI Auto-Healer Check
+After=network-online.target AdGuardHome.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -B /usr/local/bin/vickyhome-ai-healer.py
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+TimeoutStartSec=90

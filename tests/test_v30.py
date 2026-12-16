@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import py_compile
+import shutil
 import tempfile
 import threading
 import types
@@ -503,9 +504,83 @@ class TestFullStackV19(unittest.TestCase):
         self.assertIn("dash:play", dash_kb)
         self.assertIn("dash:pause", dash_kb)
         self.assertIn("cel:newyear", dash_kb)
+        self.assertIn("heal:check", dash_kb)
         cin_kb = json.dumps(self.bot.build_cinema_keyboard())
         self.assertIn("cin:play", cin_kb)
         self.assertIn("cin:pause", cin_kb)
+
+    def test_ai_healer_safety_failover_and_cooldowns(self):
+        healer = _load_module("ai_healer_test", REPO_ROOT / "scripts" / "vickyhome-ai-healer.py")
+
+        # 1. Strict allowlist gate rejects dangerous or non-allowlisted actions
+        approved, rejected = healer.validate_actions([
+            "restart_service:vickyhome-cinema",
+            "restart_service:ssh",
+            "restart_service:wicd",
+            "rm -rf /",
+            "reboot",
+            "clear_caches",
+            "trim_logs_and_tmp",
+            "cool_cpu",
+            "restart_dashboard",
+        ])
+        self.assertEqual(approved, ["restart_service:vickyhome-cinema", "clear_caches", "trim_logs_and_tmp", "cool_cpu", "restart_dashboard"])
+        self.assertEqual(rejected, ["restart_service:ssh", "restart_service:wicd", "rm -rf /", "reboot"])
+
+        # 2. Secret scrubber strips all key formats before any external AI call
+        raw_log = "Authorization: Bearer abc123 token=secret999 AIzaSyABCDEF1234567890123456789012345 gsk_secretgroqkey123456789012345 sk-or-v1-secretopenrouterkey1234567890"
+        scrubbed = healer.scrub_secrets(raw_log)
+        for leaked in ("abc123", "secret999", "AIzaSyABCDEF", "gsk_secretgroq", "sk-or-v1-secret"):
+            self.assertNotIn(leaked, scrubbed)
+
+        # 3. Markdown-fenced JSON parsing from LLMs
+        parsed = healer._extract_json_obj('```json\n{"severity":"warn","root_cause":"High RAM","actions":["clear_caches"],"advice":"Monitor"}\n```')
+        self.assertEqual(parsed["actions"], ["clear_caches"])
+
+        # 4. Offline SRE fallback works when all API keys are empty
+        fake_snap = {
+            "timestamp": "2026-12-16 21:35:00",
+            "hostname": "vickyhome",
+            "mem": {"total_mb": 992, "avail_mb": 55, "swap_total_mb": 1487, "swap_used_mb": 200, "swap_pct": 13.4},
+            "temp_c": 89.0,
+            "load": {"1m": 1.2, "5m": 1.1, "15m": 0.9},
+            "disk": {"total_gb": 145.0, "free_gb": 10.0, "used_pct": 93.1},
+            "services": {"vickyhome-cinema": "down"},
+            "dashboard": {"running": True, "api_ok": True, "error": ""},
+            "anomalies": [
+                {"type": "service_down", "target": "vickyhome-cinema", "severity": "warn", "detail": "cinema down"},
+                {"type": "low_ram", "target": "memory", "severity": "critical", "detail": "RAM 55 MB"},
+                {"type": "high_disk", "target": "/", "severity": "critical", "detail": "Disk 93%"},
+                {"type": "high_temp", "target": "cpu", "severity": "critical", "detail": "Temp 89C"},
+            ],
+            "error_logs": {},
+        }
+        empty_cfg = dict(healer.DEFAULT_CONFIG)
+        diag = healer.diagnose_with_ai(fake_snap, empty_cfg)
+        self.assertEqual(diag["severity"], "critical")
+        self.assertIn("restart_service:vickyhome-cinema", diag["actions"])
+        self.assertIn("clear_caches", diag["actions"])
+        self.assertIn("trim_logs_and_tmp", diag["actions"])
+        self.assertIn("cool_cpu", diag["actions"])
+
+        # 5. Cooldown + hourly anti-loop cap
+        st = {"action_timestamps": {"clear_caches": 1000.0}, "recent_actions": [1100.0]}
+        res = healer.execute_allowlisted_plan(["clear_caches", "reboot"], st, {"ACTION_COOLDOWN_SEC": "1800", "MAX_ACTIONS_PER_HOUR": "2"}, dry_run=True, now_ts=1200.0)
+        by_act = {r["action"]: r["status"] for r in res}
+        self.assertEqual(by_act["clear_caches"], "cooldown")
+        self.assertEqual(by_act["reboot"], "blocked_unsafe")
+
+        # 6. Automatic key inheritance from tgbot.conf
+        td = Path(tempfile.mkdtemp(prefix="healer_cfg_"))
+        try:
+            tg_f = td / "tg.conf"
+            h_f = td / "h.conf"
+            tg_f.write_text("GEMINI_API_KEY=AIzaInheritedKey12345\n", encoding="utf-8")
+            h_f.write_text("AUTO_HEAL=1\nGEMINI_API_KEY=\n", encoding="utf-8")
+            loaded = healer.load_config(str(h_f), str(tg_f))
+            self.assertEqual(loaded["GEMINI_API_KEY"], "AIzaInheritedKey12345")
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
 
     def test_telegram_security_schedule_and_auth_helpers(self):
         sched = self.bot.parse_security_schedule("23:00-06:00")
