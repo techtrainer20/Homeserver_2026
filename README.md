@@ -11,7 +11,7 @@ Turn an old **1 GB RAM / 32-bit laptop** (like a Lenovo IdeaPad S10e running Deb
 
 ---
 
-## Live Wall Dashboard Screenshots (`1024x576` — `v1.9`)
+## Live Wall Dashboard Screenshots (`1024x576` — `v2.0`)
 
 | Main Dashboard (Clock, Weather, Events & Online Photos) | System Health Slide (Health Score, Bandwidth, Services & Security) |
 | :---: | :---: |
@@ -25,14 +25,15 @@ Turn an old **1 GB RAM / 32-bit laptop** (like a Lenovo IdeaPad S10e running Deb
 | :---: |
 | ![Server Photos Slide](docs/screenshots/server-photos.png) |
 
-### What's New in `homeserver_2026` v1.9 — Projector Home Cinema (`:8096`)
-- **Netflix-Style 10-Foot Projector Theater ([cinema/vickyhome-cinema.py](cinema/vickyhome-cinema.py)):** Pure Python stdlib media server (~15–18 MB RAM, 0% idle CPU — built for 1 GB / 32-bit hardware where Plex/Jellyfin cannot run). Open `http://<server-ip>:8096` in your Smart / Android Projector browser instead of raw FileBrowser!
-- **Automatic Movie Posters & Cast by Title (Zero API Key):** Automatically cleans release filenames (e.g. `isaiDub.io_-_The_Odyssey_2026_1080p_HD.mp4` → `The Odyssey (2026)`), fetches & caches lightweight `360px` official HD movie posters + cast from **IMDb** / **Apple iTunes** in `/var/cache/vickyhome-cinema/posters/` (pre-warmed on startup, 2:3 vertical Netflix-style cards), while personal phone/camera clips automatically use `ffmpeg` frame thumbnails.
-- **Projector Remote D-Pad & Keyboard Controls:** Navigate poster cards with arrow keys (`←`/`→`/`↑`/`↓` + `Enter`), and control playback with `Space` (play/pause), `←`/`→` (`±15s`), `↑`/`↓` (volume), `F` (fullscreen), `C` (subtitles), `+` (subtitle size `S/M/L/XL`), and `Esc`/`Back`.
-- **Continue Watching + Instant Seeking:** RFC 7233 HTTP `206 Partial Content` byte-range streaming for smooth multi-GB seeking + server-side watch-position memory (`/var/lib/vickyhome-cinema/progress.json`).
-- **Auto `.srt` / `.vtt` Subtitles & MKV Hardware Escape Hatch:** Automatically finds sidecar `.srt`/`.vtt` subtitles and converts `.srt` → WebVTT on the fly; includes one-tap **Open in VLC**, **MX Player**, **`.m3u` playlist**, and **Copy URL** buttons for `.mkv`/HEVC/AC3 files that projector browsers can't decode natively.
-- **USB Drive Movie Shelf & Cinema Mode:** Plug in any USB drive (`/home/shared/USB-*` or `/media/usbdrive`) and movies appear instantly under **USB Drive Movies**; toggle **Cinema Mode** (in the Cinema UI or via Telegram `/cinema on`) to dim the Lenovo S10e wall display during movie night!
-- **Fresh Non-Repeating Wall Photos & Disk Optimizer:** Upgraded `newdash25.py` to continuously rotate fresh Bing Daily (4 markets) + Picsum photos pre-resized once on download (~45 KB each) with a no-repeat shuffle deck, plus added safe [scripts/disk_optimize.sh](scripts/disk_optimize.sh) (APT cache + systemd journal vacuum + old rotated logs).
+### What's New in `homeserver_2026` v2.0 — Compact Projector Cinema, Live Phone Remote & Interactive Telegram Controls
+- **Compact 1-Screen Projector Cinema UI (`:8096`, [cinema/vickyhome-cinema.py](cinema/vickyhome-cinema.py)):** Defaults to a clean **Movies** tab (personal phone clips like `Oppo find x9` / `iPhone_Photos` are neatly separated into a **Personal Clips** tab so your movie wall never gets bloated or hard to scroll!), tighter 2:3 vertical poster cards, full spatial D-pad/projector remote navigation across Top Bar ↔ Tabs ↔ Poster Grid ↔ Preview Modal, and a 1-screen **Movie Info Spotlight Modal** (Poster, Cast, Resume %, Favorite, Play/Start Over, VLC/MX Player).
+- **Live Phone-as-Projector Remote (`http://<server-ip>:8096/remote`):** Turn your phone into a wireless touchpad/remote for your projector — **explicit ▶ Play & ⏸ Pause**, `-30s/-15s/+15s/+1m` seek, Volume/Mute, **WebAudio Dialogue Boost (100% / 150% / 200%)** for quiet projector speakers, **Dark/Bright/Vivid Picture Presets**, **Sleep Timer (30m / 60m / 90m)**, **⭐ Favorites**, **🎲 Surprise Me** movie picker, and one-tap movie launching from your phone straight onto the projector!
+- **Interactive Tap-Button Telegram Remote (`/menu`, `/dash`, `/cinema`):** Added Telegram inline button panels (`callback_query` with strict owner-only guard) + explicit **`/play`**, **`/pause`**, **`/slide play`**, **`/slide pause`** (backed by deterministic `POST /api/rotate/set` on `:8765`), plus full Telegram Projector Cinema controls (`/cinema play|pause|stop|back|fwd|boost|sleep 30|surprise|on|off`).
+- **Upgraded Phone Remote (`:8765`):** Separate **▶ Play** & **⏸ Pause** buttons plus direct links to both **Projector Cinema (`:8096`)** and **Projector Phone Remote (`:8096/remote`)**.
+
+### Earlier Release Highlights (`v1.9` / `v1.5` / `v1.2`)
+- **Automatic Movie Posters & Cast (Zero API Key):** IMDb / iTunes HD movie poster & cast caching in `/var/cache/vickyhome-cinema/posters/`, RFC 7233 `206` streaming, `.srt` → WebVTT conversion, USB Drive shelf, and Cinema Mode wall-screen dimmer.
+- **Fresh Non-Repeating Wall Photos & Disk Optimizer:** Multi-market Bing Daily + Picsum continuous rotation with no-repeat shuffle deck (~45 KB/photo) + safe [scripts/disk_optimize.sh](scripts/disk_optimize.sh).
 
 ### Earlier Release Highlights (`v1.5` & `v1.2`)
 - **4-Tab Installable PWA Phone Remote (`:8765`):** Added `/manifest.json`, **Projector Cinema (`:8096`)** quick-launch button, constant-time token auth, **Events CRUD manager**, **Alerts & Log viewer**, and **Live Settings editor**.
@@ -173,12 +174,14 @@ Runs as unprivileged user `vickybot` inside a strict `systemd` sandbox (`Protect
 
 | Telegram Command | Action |
 | :--- | :--- |
-| `/dash` / `/health` | Live wall dashboard status & unified `0–100` server health score |
-| `/slide <1-7\|name\|next\|pause>` | Switch wall display slides or pause/resume auto-rotation remotely |
+| `/menu` / `/dash` | Open interactive **tap-button remote** (Play, Pause, Slides, Cinema, Security) |
+| `/play` / `/pause` | Explicitly **Play/Resume** or **Pause** wall dashboard slide rotation |
+| `/health` | Unified `0–100` server health score & active warnings |
+| `/slide <1-7\|name\|next\|play\|pause>` | Switch wall display slides or control auto-rotation remotely |
 | `/theme <auto\|day\|evening\|night\|oled>` | Switch wall display theme remotely |
 | `/banner <text\|clear>` | Show a banner on the wall display (`!text` = urgent red, `?text` = amber) |
 | `/brightness <20-100>` / `/timer <mins>` / `/night <on\|off>` | Adjust brightness, countdown timer, or minimal Night Clock screen |
-| `/cinema [on\|off]` | Projector Cinema (`:8096`) library summary & toggle Cinema Mode (dims wall screen) |
+| `/cinema [play\|pause\|stop\|back\|fwd\|boost\|sleep 30\|surprise\|on\|off]` | Interactive Projector Cinema (`:8096`) remote buttons & Cinema Mode |
 | `/security_on` or `security` | Arm USB webcam motion & person security monitoring |
 | `/security_off` or `security off` | Disarm monitoring and close webcam immediately |
 | `/security_status` | Show armed state, cooldown, camera path & recent event log |
@@ -206,7 +209,7 @@ Runs as unprivileged user `vickybot` inside a strict `systemd` sandbox (`Protect
   ```
 - **Run Automated Test Suite (zero external dependencies):**
   ```bash
-  python3 tests/test_v19.py
+  python3 tests/test_v20.py
   ```
 
 ---
@@ -254,7 +257,7 @@ homeserver_2026/
 │   ├── 99-auto-usb-mount.rules            # Safe USB partition auto-mount rule
 │   └── 99-usb-webcam-power.rules          # Disables broken UVC USB webcam autosuspend
 ├── tests/
-│   └── test_v19.py                        # Automated unit, BMP, HTTP, Cinema & Telegram E2E test suite (v1.9)
+│   └── test_v20.py                        # Automated unit, BMP, HTTP, Cinema v2.0 & Telegram E2E test suite
 └── docs/screenshots/                      # Privacy-blurred live dashboard screenshots
 ```
 

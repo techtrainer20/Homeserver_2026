@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated verification suite for homeserver_2026 v1.9 (Dashboard, Remote, Bot, Auth & Projector Cinema)."""
+"""Automated verification suite for homeserver_2026 v2.0 (Dashboard, Remote, Bot, Auth & Projector Cinema)."""
 
 import ast
 import importlib.util
@@ -123,6 +123,8 @@ class TestFullStackV19(unittest.TestCase):
         cls._orig_userprofile = os.environ.get("USERPROFILE")
         os.environ["HOME"] = cls.tmpdir.name
         os.environ["USERPROFILE"] = cls.tmpdir.name
+        cls._orig_proxies = {k: os.environ.pop(k, None) for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")}
+        os.environ["NO_PROXY"] = "127.0.0.1,localhost"
 
         cls.dash = _load_module("newdash25_v19", REPO_ROOT / "dashboard" / "newdash25.py", stub_missing=True)
         cls.cinema = _load_module("cinema_v19", REPO_ROOT / "cinema" / "vickyhome-cinema.py")
@@ -148,12 +150,14 @@ class TestFullStackV19(unittest.TestCase):
         cls.media_dir = Path(cls.tmpdir.name) / "shared"
         (cls.media_dir / "Movies").mkdir(parents=True)
         (cls.media_dir / "USB-Drive").mkdir(parents=True)
+        (cls.media_dir / "Oppo find x9").mkdir(parents=True)
         (cls.media_dir / "Movies" / "Interstellar.2014.mp4").write_bytes(b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" * 10)
         (cls.media_dir / "Movies" / "Interstellar.2014.en.srt").write_text(
             "1\n00:00:01,500 --> 00:00:04,250\nStay!<script>alert(1)</script>\n",
             encoding="utf-8",
         )
         (cls.media_dir / "USB-Drive" / "Vacation_Clip.mkv").write_bytes(b"MKVDATA" * 40)
+        (cls.media_dir / "Oppo find x9" / "VID_20260901_120000.mp4").write_bytes(b"CLIPDATA" * 20)
 
         cin_cfg = {
             "HOST": "127.0.0.1",
@@ -189,6 +193,9 @@ class TestFullStackV19(unittest.TestCase):
             os.environ.pop("USERPROFILE", None)
         else:
             os.environ["USERPROFILE"] = cls._orig_userprofile
+        for k, v in cls._orig_proxies.items():
+            if v is not None:
+                os.environ[k] = v
         cls.tmpdir.cleanup()
 
     def _req(self, path, method="GET", body=None, token="TEST_SECRET_TOKEN_19", use_header=False, base=None, extra_headers=None):
@@ -209,10 +216,10 @@ class TestFullStackV19(unittest.TestCase):
             return r.status, dict(r.headers), r.read()
 
     def test_versions(self):
-        self.assertEqual(self.dash.DASHBOARD_VERSION, "1.9")
-        self.assertEqual(self.cinema.CINEMA_VERSION, "1.9")
-        self.assertEqual(self.bot.BOT_VERSION, "1.9")
-        self.assertEqual(self.auth.AUTH_ALERT_VERSION, "1.9")
+        self.assertEqual(self.dash.DASHBOARD_VERSION, "2.0")
+        self.assertEqual(self.cinema.CINEMA_VERSION, "2.0")
+        self.assertEqual(self.bot.BOT_VERSION, "2.0")
+        self.assertEqual(self.auth.AUTH_ALERT_VERSION, "2.0")
 
     def test_deep_merge_config_and_health_score(self):
         merged = self.dash.deep_merge_config(
@@ -243,8 +250,18 @@ class TestFullStackV19(unittest.TestCase):
         code, _, html_b = self._req("/")
         html_s = html_b.decode("utf-8")
         self.assertEqual(code, 200)
-        self.assertIn("Wall Dashboard Control v1.9", html_s)
-        self.assertIn("Projector Cinema Theater (:8096)", html_s)
+        self.assertIn("Wall Dashboard Control v2.0", html_s)
+        self.assertIn("Projector Cinema (:8096)", html_s)
+        self.assertIn("Projector Remote (:8096)", html_s)
+        self.assertIn("setRotationPaused(false)", html_s)
+        self.assertIn("setRotationPaused(true)", html_s)
+
+        _, _, r_pause = self._req("/api/rotate/set", method="POST", body={"paused": True})
+        self.assertIn("paused", json.loads(r_pause.decode("utf-8"))["status"].lower())
+        self.assertTrue(self.dash.STATE.rotation_paused)
+        _, _, r_play = self._req("/api/rotate/set", method="POST", body={"paused": False})
+        self.assertIn("playing", json.loads(r_play.decode("utf-8"))["status"].lower())
+        self.assertFalse(self.dash.STATE.rotation_paused)
 
         _, _, raw_c = self._req("/api/config", use_header=True)
         cfg = json.loads(raw_c.decode("utf-8"))["config"]
@@ -270,13 +287,15 @@ class TestFullStackV19(unittest.TestCase):
         self.assertIn("Open in VLC", html_s)
         self.assertIn("MX Player", html_s)
 
-        # 2. Library scan finds Movies, USB-Drive, and .srt subtitles
+        # 2. Library scan separates Movies from Personal Clips, finds USB & .srt subtitles
         code, _, lib_b = self._req("/api/library?refresh=1", base=self.cin_url, token=None)
         self.assertEqual(code, 200)
         lib = json.loads(lib_b.decode("utf-8"))
-        self.assertEqual(lib["total"], 2)
+        self.assertEqual(lib["total"], 3)
+        self.assertEqual(lib["movies_count"], 2)
+        self.assertEqual(lib["clips_count"], 1)
         self.assertEqual(len(lib["usb_movies"]), 1)
-        movie = [i for i in lib["items"] if i["ext"] == "MP4"][0]
+        movie = [i for i in lib["items"] if i["ext"] == "MP4" and not i["is_clip"]][0]
         self.assertEqual(movie["title"], "Interstellar (2014)")
         self.assertEqual(
             self.cinema.pretty_title("isaiDub.io_-_Collision_Course_2026_Original_1080p_HD.mp4"),
@@ -376,7 +395,7 @@ class TestFullStackV19(unittest.TestCase):
         code, _, cm_b = self._req(
             "/api/cinema_mode",
             method="POST",
-            body={"enabled": True, "title": "Interstellar 2014"},
+            body={"enabled": True, "title": "Interstellar (2014)"},
             base=self.cin_url,
             token=None,
         )
@@ -386,14 +405,37 @@ class TestFullStackV19(unittest.TestCase):
         self.assertIn("wall screen dimmed", cm["status"])
         self.assertTrue(self.dash.STATE.night_sleep_toggle_req)
 
+        # 8. v2.0 Phone Remote page, Favorites & Live Remote Command Queue
+        code_rm, _, rm_html = self._req("/remote", base=self.cin_url, token=None)
+        self.assertEqual(code_rm, 200)
+        self.assertIn("Projector Remote", rm_html.decode("utf-8"))
+
+        code_fv, _, fv_b = self._req("/api/favorites", method="POST", body={"path": movie["rel"]}, base=self.cin_url, token=None)
+        self.assertEqual(code_fv, 200)
+        self.assertTrue(json.loads(fv_b.decode("utf-8"))["favorite"])
+
+        self._req("/api/remote/cmd", method="POST", body={"action": "play"}, base=self.cin_url, token=None)
+        self._req("/api/remote/cmd", method="POST", body={"action": "pause"}, base=self.cin_url, token=None)
+        _, _, poll_b = self._req("/api/remote/poll?after=0", base=self.cin_url, token=None)
+        cmds = json.loads(poll_b.decode("utf-8"))["commands"]
+        self.assertEqual([c["action"] for c in cmds[-2:]], ["play", "pause"])
+
+        self._req("/api/remote/state", method="POST", body={"playing": True, "paused": False, "title": "Interstellar (2014)", "position": 42}, base=self.cin_url, token=None)
+        _, _, st_b = self._req("/api/remote/state", base=self.cin_url, token=None)
+        self.assertEqual(json.loads(st_b.decode("utf-8"))["title"], "Interstellar (2014)")
+
     def test_telegram_bot_dashboard_and_cinema_e2e(self):
         bot_cfg = {
             "DASH_URL": self.base_url,
             "DASH_TOKEN": "TEST_SECRET_TOKEN_19",
             "CINEMA_URL": self.cin_url,
         }
-        self.assertIn("Wall Dashboard v1.9", self.bot.cmd_dash(bot_cfg))
+        self.assertIn("Wall Dashboard v2.0", self.bot.cmd_dash(bot_cfg))
         self.assertIn("Health Score:", self.bot.cmd_health(bot_cfg))
+        self.assertIn("paused", self.bot.cmd_pause(bot_cfg).lower())
+        self.assertIn("playing", self.bot.cmd_play(bot_cfg).lower())
+        self.assertIn("paused", self.bot.cmd_slide(bot_cfg, "pause").lower())
+        self.assertIn("playing", self.bot.cmd_slide(bot_cfg, "play").lower())
         self.assertIn("Switched to slide 3", self.bot.cmd_slide(bot_cfg, "system"))
         self.assertIn("Theme set to OLED", self.bot.cmd_theme(bot_cfg, "oled"))
         self.assertIn("Banner displayed", self.bot.cmd_banner(bot_cfg, "!Movie starting"))
@@ -401,8 +443,17 @@ class TestFullStackV19(unittest.TestCase):
         self.assertIn("Timer started", self.bot.cmd_timer(bot_cfg, "5"))
         self.assertIn("Timer canceled", self.bot.cmd_timer(bot_cfg, "cancel"))
         self.assertIn("Night Clock ON", self.bot.cmd_night(bot_cfg, "on"))
-        self.assertIn("Projector Cinema v1.9", self.bot.cmd_cinema(bot_cfg, ""))
+        self.assertIn("Projector Cinema v2.0", self.bot.cmd_cinema(bot_cfg, ""))
+        self.assertIn("Play", self.bot.cmd_cinema(bot_cfg, "play"))
+        self.assertIn("Pause", self.bot.cmd_cinema(bot_cfg, "pause"))
         self.assertIn("Cinema Mode OFF", self.bot.cmd_cinema(bot_cfg, "off"))
+
+        dash_kb = json.dumps(self.bot.build_dash_keyboard())
+        self.assertIn("dash:play", dash_kb)
+        self.assertIn("dash:pause", dash_kb)
+        cin_kb = json.dumps(self.bot.build_cinema_keyboard())
+        self.assertIn("cin:play", cin_kb)
+        self.assertIn("cin:pause", cin_kb)
 
     def test_telegram_security_schedule_and_auth_helpers(self):
         sched = self.bot.parse_security_schedule("23:00-06:00")

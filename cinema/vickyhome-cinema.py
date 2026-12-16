@@ -1,28 +1,26 @@
 #!/usr/bin/env python3
 """
-vickyhome-cinema.py (v1.9) - Lightweight Netflix-Style Projector Media Server (:8096)
+vickyhome-cinema.py (v2.0) - Compact 10-Foot Projector Theater & Live Phone Remote (:8096)
 Engineered for 1 GB RAM / 32-bit Debian home servers (Lenovo S10e / Raspberry Pi).
-Zero heavy dependencies (Python 3 stdlib + optional ffmpeg for cached thumbnails).
+Zero heavy dependencies (Python 3 stdlib + optional ffmpeg for personal-clip thumbnails).
 
-Features:
-- 10-foot dark theater UI built for Smart / Android Projector browsers
-- Full D-pad / arrow-key / remote-control navigation with high-contrast focus ring
-- RFC 7233 HTTP Byte-Range (206 Partial Content) streaming in 128 KB chunks
-- Server-side "Continue Watching" resume position persistence
-- Automatic .srt / .vtt subtitle discovery & on-the-fly .srt -> WebVTT conversion
-- Adjustable big-screen subtitle size (S / M / L / XL) & playback speed
-- One-tap "Open in VLC" / "Open in MX Player" Android intents + .m3u playlist for MKV/HEVC
-- Plug & Play USB Drive shelf (/home/shared/USB-Drive) + folder/series Auto-Next
-- Optional Cinema Mode integration to dim the wall dashboard (:8765) during playback
+v2.0 Highlights:
+- Compact 1-screen projector UI (Movies tab default; personal camera clips separated!)
+- Full spatial D-pad / projector remote navigation across Top Bar -> Tabs -> Poster Grid -> Preview Modal
+- Movie Info Spotlight Modal (Poster, Cast, Resume %, Favorite, Play, Start Over, VLC/MX Player)
+- Live Phone-as-Projector Remote (/remote): Play, Pause, Seek, Volume, Audio Boost, Sleep Timer & Launch Movies!
+- Favorites / Watchlist persistence, "Surprise Me" picker, WebAudio Dialogue Boost (up to 200%), Picture Presets
+- Automatic IMDb/iTunes HD poster & cast lookup + RFC 7233 206 byte-range streaming + .srt -> WebVTT
 """
 
-CINEMA_VERSION = "1.9"
+CINEMA_VERSION = "2.0"
 
 import hashlib
 import html
 import json
 import mimetypes
 import os
+import random
 import re
 import shutil
 import signal
@@ -54,11 +52,17 @@ CONF_PATH = "/etc/vickyhome-cinema.conf"
 VIDEO_EXTS = {".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".ts"}
 SUB_EXTS = {".srt", ".vtt"}
 POSTER_NAMES = ("poster.jpg", "poster.png", "cover.jpg", "cover.png", "folder.jpg", "folder.png")
+PERSONAL_CLIP_FOLDERS = (
+    "oppo", "iphone", "vivo", "samsung", "pixel", "redmi", "xiaomi", "oneplus",
+    "realme", "poco", "record", "photos", "camera", "dcim", "whatsapp", "ipad", "backups",
+)
 STREAM_CHUNK_SIZE = 128 * 1024
 THUMB_SEM = threading.Semaphore(1)
 POSTER_NET_SEM = threading.Semaphore(2)
 PROGRESS_LOCK = threading.Lock()
+FAV_LOCK = threading.Lock()
 SCAN_LOCK = threading.Lock()
+REMOTE_LOCK = threading.Lock()
 
 MIME_OVERRIDES = {
     ".mp4": "video/mp4",
@@ -109,7 +113,6 @@ def safe_resolve_media_path(media_root, rel_path):
     if not cleaned:
         return root_real
     candidate = os.path.realpath(os.path.join(root_real, cleaned))
-    # Also allow symlinks inside media_root pointing to USB mount (/media/usbdrive)
     raw_joined = os.path.normpath(os.path.join(root_real, cleaned))
     if raw_joined.startswith(root_real + os.sep) or raw_joined == root_real:
         if os.path.exists(candidate):
@@ -126,7 +129,6 @@ def pretty_title(filename):
     # Remove file-size tags like "(3.6_GB)" or "_1.5_GB_" BEFORE replacing dots with spaces
     s = re.sub(r"\(?(?<![a-z0-9])\d+(?:[._]\d+)?[_\s]*(?:gb|mb)(?![a-z0-9])\)?", "", stem, flags=re.I)
     s = re.sub(r"[._]+", " ", s)
-    # Strip common site prefixes like "isaiDub io - " or "Moviesda Mobi - "
     s = re.sub(
         r"^(?:isai\s*dub|moviesda|tamilrockers|tamilmv|tamilyogi|kuttymovies|filmyzilla|vegamovies)"
         r"(?:\s+(?:io|in|net|com|org|mobi|pro|cc|co|tv|me))?\s*[-:]\s*",
@@ -134,7 +136,6 @@ def pretty_title(filename):
         s,
         flags=re.I,
     )
-    # Remove common release/quality tags
     s = re.sub(
         r"\b(?:original|1080p|720p|480p|2160p|4k|hd|uhd|hq|predvd|dvdrip|webrip|web-dl|webdl|bluray|brrip|hdrip|x264|x265|hevc|aac|esub|esubs)\b",
         "",
@@ -145,7 +146,6 @@ def pretty_title(filename):
     s = re.sub(r"\(\s*\)", "", s)
     s = re.sub(r"\s*-\s*$", "", s)
     s = re.sub(r"\s+", " ", s).strip()
-    # Format trailing/embedded release year cleanly: "Sigma 2026" -> "Sigma (2026)"
     m_yr = re.search(r"\b(19\d{2}|20\d{2})\b", s)
     if m_yr and f"({m_yr.group(1)})" not in s:
         yr = m_yr.group(1)
@@ -158,7 +158,6 @@ def pretty_title(filename):
 
 
 def split_title_and_year(clean_title):
-    """Split 'Collision Course (2026)' into ('Collision Course', 2026)."""
     s = (clean_title or "").strip()
     m = re.search(r"\((\d{4})\)\s*$", s)
     if m:
@@ -171,11 +170,21 @@ def split_title_and_year(clean_title):
     return s, None
 
 
+def is_personal_clip_folder(folder_name, filename=""):
+    fl = (folder_name or "").strip().lower()
+    fn = (filename or "").strip().lower()
+    if any(tok in fl for tok in PERSONAL_CLIP_FOLDERS):
+        return True
+    if re.match(r"^(?:vid|img|pxl|mov|win|dji|gopr|whatsapp|screen|camera_video|dsc)[_\-\s0-9]", fn):
+        return True
+    return False
+
+
 def _http_get_bytes(url, timeout=6, max_bytes=2 * 1024 * 1024):
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Mozilla/5.0 (X11; Linux i686) VickyHomeCinema/1.9",
+            "User-Agent": "Mozilla/5.0 (X11; Linux i686) VickyHomeCinema/2.0",
             "Accept": "*/*",
             "Connection": "close",
         },
@@ -193,7 +202,6 @@ def _normalize_match_str(s):
 
 
 def _lookup_imdb_poster(base_title, year=None):
-    """Zero-API-key movie poster lookup via IMDb Suggestion API (strong Indian + Hollywood coverage)."""
     queries = []
     if year:
         queries.append(f"{base_title} {year}")
@@ -232,9 +240,7 @@ def _lookup_imdb_poster(base_title, year=None):
             elif want_norm and (want_norm in cand_norm or cand_norm in want_norm):
                 score += 30
             else:
-                want_words = set(want_norm.split())
-                cand_words = set(cand_norm.split())
-                overlap = len(want_words & cand_words)
+                overlap = len(set(want_norm.split()) & set(cand_norm.split()))
                 if overlap == 0:
                     continue
                 score += overlap * 12
@@ -250,7 +256,6 @@ def _lookup_imdb_poster(base_title, year=None):
                 score += 10
             if score > best_score:
                 best_score = score
-                # Request lightweight 360px wide poster from Amazon CDN (fast on 1 GB RAM / 32-bit)
                 sized_url = re.sub(r"\._V1_[^/]*\.jpg$", "._V1_UX360_.jpg", img, flags=re.I)
                 best = {
                     "url": sized_url,
@@ -266,7 +271,6 @@ def _lookup_imdb_poster(base_title, year=None):
 
 
 def _lookup_itunes_poster(base_title, year=None):
-    """Zero-API-key fallback movie poster lookup via Apple iTunes Search API."""
     term = f"{base_title} {year}" if year else base_title
     q = urllib.parse.urlencode({"term": term, "media": "movie", "entity": "movie", "limit": 5})
     url = f"https://itunes.apple.com/search?{q}"
@@ -318,7 +322,6 @@ def format_size(num_bytes):
 
 
 def srt_to_vtt(srt_text):
-    """Convert .srt subtitle text to valid WebVTT in pure Python."""
     text = (srt_text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     if text.strip().upper().startswith("WEBVTT"):
         return text
@@ -337,7 +340,6 @@ def srt_to_vtt(srt_text):
                 t2 = "0" + t2
             out.append(f"{t1} --> {t2}{m.group(5)}")
         else:
-            # Strip unsafe script tags while preserving simple <i>/<b> styling
             safe_line = re.sub(r"</?(?:script|iframe|object|embed)[^>]*>", "", line, flags=re.I)
             out.append(safe_line)
     return "\n".join(out) + "\n"
@@ -354,7 +356,6 @@ def read_text_with_fallback(path):
 
 
 def parse_range_header(range_hdr, file_size):
-    """Parse HTTP Range header ('bytes=start-end'). Returns (start, end) or None."""
     if not range_hdr or not range_hdr.startswith("bytes="):
         return None
     spec = range_hdr[6:].split(",", 1)[0].strip()
@@ -379,7 +380,6 @@ def parse_range_header(range_hdr, file_size):
 
 
 def find_subtitles_for_video(video_abs, media_root):
-    """Find matching .srt / .vtt sidecar subtitles next to a video file."""
     vpath = Path(video_abs)
     parent = vpath.parent
     stem_low = vpath.stem.lower()
@@ -423,6 +423,7 @@ class CinemaEngine:
         self.thumb_dir = os.path.join(self.cache_dir, "thumbs")
         self.poster_dir = os.path.join(self.cache_dir, "posters")
         self.progress_path = os.path.join(self.state_dir, "progress.json")
+        self.favorites_path = os.path.join(self.state_dir, "favorites.json")
         self.max_thumbs = max(20, int(cfg.get("MAX_THUMBS", "250") or "250"))
         self.poster_fetch_enabled = str(cfg.get("POSTER_FETCH_ENABLED", "1")).strip() != "0"
         self.has_ffmpeg = bool(shutil.which("ffmpeg"))
@@ -436,30 +437,48 @@ class CinemaEngine:
 
         self._scan_cache = None
         self._scan_ts = 0.0
-        self._progress = self._load_progress()
+        self._progress = self._load_json(self.progress_path, {})
+        fav_raw = self._load_json(self.favorites_path, [])
+        self._favorites = set(fav_raw) if isinstance(fav_raw, list) else set()
 
-    def _load_progress(self):
-        if not os.path.exists(self.progress_path):
-            return {}
+        # Live Projector <-> Phone / Telegram Remote command queue & playback state
+        self._cmd_seq = 0
+        self._cmd_queue = []
+        self._player_state = {
+            "playing": False,
+            "paused": False,
+            "rel": "",
+            "title": "",
+            "position": 0.0,
+            "duration": 0.0,
+            "volume": 100,
+            "muted": False,
+            "boost": 1.0,
+            "sleep_minutes": 0,
+            "updated_at": 0.0,
+        }
+
+    def _load_json(self, path, default):
+        if not os.path.exists(path):
+            return default
         try:
-            with open(self.progress_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
         except Exception:
-            return {}
+            return default
 
-    def _save_progress(self):
-        tmp = f"{self.progress_path}.tmp.{os.getpid()}"
+    def _save_json_atomic(self, path, data):
+        tmp = f"{path}.tmp.{os.getpid()}"
         try:
             Path(self.state_dir).mkdir(parents=True, exist_ok=True)
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self._progress, f, indent=2)
+                json.dump(data, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, self.progress_path)
+            os.replace(tmp, path)
             return True
         except Exception as e:
-            print(f"[cinema progress save err] {e}", file=sys.stderr, flush=True)
+            print(f"[cinema save err] {e}", file=sys.stderr, flush=True)
             try:
                 if os.path.exists(tmp):
                     os.remove(tmp)
@@ -479,7 +498,6 @@ class CinemaEngine:
         dur = max(0.0, float(duration or 0.0))
         with PROGRESS_LOCK:
             if dur > 0 and pos / dur >= 0.96:
-                # Completed -> mark watched & remove from Continue Watching
                 self._progress[rel] = {
                     "position": round(dur, 1),
                     "duration": round(dur, 1),
@@ -493,18 +511,80 @@ class CinemaEngine:
                     "watched": False,
                     "updated_at": int(time.time()),
                 }
-            # Cap history size to 500 items for tiny RAM/disk footprint
             if len(self._progress) > 500:
                 oldest = sorted(self._progress.items(), key=lambda kv: kv[1].get("updated_at", 0))[:50]
                 for k, _ in oldest:
                     self._progress.pop(k, None)
-            return self._save_progress()
+            return self._save_json_atomic(self.progress_path, self._progress)
 
     def clear_progress(self, rel_path):
         rel = (rel_path or "").replace("\\", "/").lstrip("/")
         with PROGRESS_LOCK:
             self._progress.pop(rel, None)
-            return self._save_progress()
+            return self._save_json_atomic(self.progress_path, self._progress)
+
+    def toggle_favorite(self, rel_path, force_val=None):
+        rel = (rel_path or "").replace("\\", "/").lstrip("/")
+        if not rel:
+            return False
+        with FAV_LOCK:
+            if force_val is None:
+                if rel in self._favorites:
+                    self._favorites.remove(rel)
+                    is_fav = False
+                else:
+                    self._favorites.add(rel)
+                    is_fav = True
+            else:
+                if force_val:
+                    self._favorites.add(rel)
+                    is_fav = True
+                else:
+                    self._favorites.discard(rel)
+                    is_fav = False
+            self._save_json_atomic(self.favorites_path, sorted(self._favorites))
+            return is_fav
+
+    def get_favorites(self):
+        with FAV_LOCK:
+            return set(self._favorites)
+
+    def enqueue_remote_cmd(self, action, payload=None):
+        with REMOTE_LOCK:
+            self._cmd_seq += 1
+            cmd = {
+                "id": self._cmd_seq,
+                "action": str(action or "").strip().lower(),
+                "payload": payload or {},
+                "ts": time.time(),
+            }
+            self._cmd_queue.append(cmd)
+            if len(self._cmd_queue) > 30:
+                self._cmd_queue = self._cmd_queue[-30:]
+            return cmd
+
+    def poll_remote_cmds(self, after_id=0):
+        cutoff = time.time() - 45.0
+        with REMOTE_LOCK:
+            self._cmd_queue = [c for c in self._cmd_queue if c["ts"] >= cutoff]
+            pending = [c for c in self._cmd_queue if c["id"] > after_id]
+            return pending, self._cmd_seq
+
+    def update_player_state(self, data):
+        if not isinstance(data, dict):
+            return
+        with REMOTE_LOCK:
+            for k in ("playing", "paused", "rel", "title", "position", "duration", "volume", "muted", "boost", "sleep_minutes"):
+                if k in data:
+                    self._player_state[k] = data[k]
+            self._player_state["updated_at"] = time.time()
+
+    def get_player_state(self):
+        with REMOTE_LOCK:
+            st = dict(self._player_state)
+            st["connected"] = (time.time() - st.get("updated_at", 0.0)) < 15.0
+            st["cinema_mode"] = self.cinema_mode_active
+            return st
 
     def scan_library(self, force=False):
         now = time.time()
@@ -517,10 +597,14 @@ class CinemaEngine:
                 self._scan_ts = now
 
         prog = self.get_progress_map()
+        favs = self.get_favorites()
         enriched = []
+        movies = []
+        clips = []
         folders = {}
         usb_items = []
         continue_items = []
+        favorite_items = []
 
         for base in items:
             it = dict(base)
@@ -543,9 +627,16 @@ class CinemaEngine:
                 it["watched"] = False
                 it["updated_at"] = 0
 
+            it["favorite"] = it["rel"] in favs
             enriched.append(it)
+            if it["favorite"]:
+                favorite_items.append(it)
             if it["is_usb"]:
                 usb_items.append(it)
+            if it["is_clip"]:
+                clips.append(it)
+            else:
+                movies.append(it)
             fld = it["folder"]
             folders[fld] = folders.get(fld, 0) + 1
 
@@ -556,8 +647,13 @@ class CinemaEngine:
             "version": CINEMA_VERSION,
             "media_root": self.media_root,
             "total": len(enriched),
+            "movies_count": len(movies),
+            "clips_count": len(clips),
+            "favorites_count": len(favorite_items),
             "cinema_mode": self.cinema_mode_active,
+            "player": self.get_player_state(),
             "continue_watching": continue_items[:12],
+            "favorites": favorite_items,
             "usb_movies": usb_items,
             "folders": folder_list,
             "items": enriched,
@@ -602,9 +698,10 @@ class CinemaEngine:
                     (parts and (parts[0].lower() == "usb-drive" or parts[0].lower().startswith("usb-")))
                     or real_abs.startswith(usb_real + os.sep)
                 )
+                is_clip = (not is_usb) and is_personal_clip_folder(folder, fname)
                 subs = find_subtitles_for_video(abs_p, self.media_root)
                 title = pretty_title(fname)
-                meta = self.get_cached_meta(title)
+                meta = self.get_cached_meta(title) if not is_clip else {}
                 found.append({
                     "id": hashlib.sha1(rel.encode("utf-8")).hexdigest()[:12],
                     "rel": rel,
@@ -618,6 +715,7 @@ class CinemaEngine:
                     "size_str": format_size(st.st_size),
                     "mtime": int(st.st_mtime),
                     "is_usb": is_usb,
+                    "is_clip": is_clip,
                     "subtitles": subs,
                     "browser_friendly": ext in (".mp4", ".m4v", ".webm"),
                 })
@@ -658,14 +756,12 @@ class CinemaEngine:
         return removed
 
     def fetch_online_poster(self, clean_title):
-        """Fetch and cache movie poster by title from IMDb / iTunes (zero API key)."""
         if not self.poster_fetch_enabled:
             return None, None
         base, yr = split_title_and_year(clean_title)
         norm_base = _normalize_match_str(base)
         if len(norm_base) < 2:
             return None, None
-        # Skip obvious personal phone/camera clip names so they fall straight through to ffmpeg
         if re.match(r"^(?:vid|img|pxl|mov|win|dji|gopr|whatsapp\s+video|screen\s*record|camera\s*video|dsc)\b", norm_base):
             return None, None
         if re.fullmatch(r"[\d\s]+", norm_base):
@@ -679,7 +775,6 @@ class CinemaEngine:
         if os.path.isfile(jpg_path) and os.path.getsize(jpg_path) > 1024:
             return jpg_path, "image/jpeg"
 
-        # Respect 24h negative cache so personal/non-movie clips don't hammer the network
         if os.path.isfile(miss_path):
             try:
                 if (time.time() - os.path.getmtime(miss_path)) < 86400:
@@ -721,12 +816,10 @@ class CinemaEngine:
                             os.remove(miss_path)
                         except OSError:
                             pass
-                    # Invalidate scan cache so cast metadata appears on next refresh
                     with SCAN_LOCK:
                         self._scan_cache = None
                     return jpg_path, "image/jpeg"
 
-            # Record negative miss so non-movie videos fall back instantly to ffmpeg
             try:
                 Path(self.poster_dir).mkdir(parents=True, exist_ok=True)
                 Path(miss_path).write_text(str(int(time.time())), encoding="utf-8")
@@ -739,19 +832,19 @@ class CinemaEngine:
         return None, None
 
     def get_or_generate_thumb(self, video_abs):
-        # 1. Manual sidecar poster (poster.jpg / <movie>.jpg) always wins
         sidecar = find_sidecar_poster(video_abs)
         if sidecar and os.path.isfile(sidecar):
             ext = os.path.splitext(sidecar)[1].lower()
             return sidecar, MIME_OVERRIDES.get(ext, "image/jpeg")
 
-        # 2. Automatic online movie poster by title (cached permanently on disk)
-        clean_title = pretty_title(os.path.basename(video_abs))
-        online_p, online_ct = self.fetch_online_poster(clean_title)
-        if online_p and os.path.isfile(online_p):
-            return online_p, online_ct
+        rel = os.path.relpath(video_abs, self.media_root).replace("\\", "/")
+        folder = rel.split("/")[0] if "/" in rel else "Root"
+        if not is_personal_clip_folder(folder, os.path.basename(video_abs)):
+            clean_title = pretty_title(os.path.basename(video_abs))
+            online_p, online_ct = self.fetch_online_poster(clean_title)
+            if online_p and os.path.isfile(online_p):
+                return online_p, online_ct
 
-        # 3. Local ffmpeg video frame capture fallback (great for offline / personal videos)
         if not self.has_ffmpeg:
             return None, None
 
@@ -765,7 +858,6 @@ class CinemaEngine:
         if os.path.isfile(out_jpg) and os.path.getsize(out_jpg) > 512:
             return out_jpg, "image/jpeg"
 
-        # Generate one lightweight thumbnail at a time so Atom CPU stays smooth during streaming
         if not THUMB_SEM.acquire(timeout=3):
             return None, None
         try:
@@ -780,7 +872,6 @@ class CinemaEngine:
             ]
             res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
             if res.returncode != 0 or not os.path.isfile(out_jpg) or os.path.getsize(out_jpg) < 512:
-                # Retry near start for short clips (<90s)
                 cmd[6] = "00:00:05"
                 subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
             if os.path.isfile(out_jpg) and os.path.getsize(out_jpg) > 512:
@@ -794,11 +885,7 @@ class CinemaEngine:
 
     def _prune_thumbs(self):
         try:
-            files = [
-                os.path.join(self.thumb_dir, f)
-                for f in os.listdir(self.thumb_dir)
-                if f.endswith(".jpg")
-            ]
+            files = [os.path.join(self.thumb_dir, f) for f in os.listdir(self.thumb_dir) if f.endswith(".jpg")]
             if len(files) > self.max_thumbs:
                 files.sort(key=lambda p: os.path.getmtime(p))
                 for old in files[: len(files) - self.max_thumbs]:
@@ -844,19 +931,19 @@ class CinemaEngine:
 
 
 def _fallback_poster_svg(title, ext="MP4"):
-    safe_t = html.escape((title or "Movie")[:28])
+    safe_t = html.escape((title or "Movie")[:24])
     safe_e = html.escape((ext or "VIDEO")[:6])
     return (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180">'
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 360">'
         '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
-        '<stop offset="0%" stop-color="#111827"/><stop offset="100%" stop-color="#1E293B"/>'
+        '<stop offset="0%" stop-color="#0F172A"/><stop offset="100%" stop-color="#1E293B"/>'
         '</linearGradient></defs>'
-        '<rect width="320" height="180" fill="url(#g)"/>'
-        '<circle cx="160" cy="78" r="30" fill="#E50914" fill-opacity="0.9"/>'
-        '<polygon points="151,64 178,78 151,92" fill="#FFFFFF"/>'
-        f'<rect x="14" y="14" width="54" height="22" rx="6" fill="#0F172A" stroke="#38BDF8" stroke-width="1"/>'
-        f'<text x="41" y="29" text-anchor="middle" fill="#7DD3FC" font-family="sans-serif" font-size="11" font-weight="bold">{safe_e}</text>'
-        f'<text x="160" y="148" text-anchor="middle" fill="#E2E8F0" font-family="sans-serif" font-size="14" font-weight="bold">{safe_t}</text>'
+        '<rect width="240" height="360" fill="url(#g)"/>'
+        '<circle cx="120" cy="155" r="34" fill="#E50914" fill-opacity="0.92"/>'
+        '<polygon points="110,139 140,155 110,171" fill="#FFFFFF"/>'
+        f'<rect x="14" y="14" width="54" height="24" rx="6" fill="#070C16" stroke="#38BDF8" stroke-width="1"/>'
+        f'<text x="41" y="30" text-anchor="middle" fill="#7DD3FC" font-family="sans-serif" font-size="11" font-weight="bold">{safe_e}</text>'
+        f'<text x="120" y="255" text-anchor="middle" fill="#F8FAFC" font-family="sans-serif" font-size="14" font-weight="bold">{safe_t}</text>'
         '</svg>'
     ).encode("utf-8")
 
@@ -871,66 +958,103 @@ THEATER_HTML = r"""<!DOCTYPE html>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
   :root {
-    --bg: #05070B; --panel: #0E1420; --card: #131B2B; --border: #1F2D45;
+    --bg: #05070B; --panel: #0C121E; --card: #121B2B; --border: #1F2D45;
     --fg: #F8FAFC; --sub: #94A3B8; --red: #E50914; --cyan: #38BDF8; --green: #10B981; --amber: #F59E0B;
   }
   body { background: var(--bg); color: var(--fg); min-height: 100vh; overflow-x: hidden; }
   header {
-    position: sticky; top: 0; z-index: 30; background: rgba(5, 7, 11, 0.94);
-    border-bottom: 1px solid var(--border); padding: 14px 24px;
-    display: flex; flex-wrap: wrap; align-items: center; gap: 14px; justify-content: space-between;
+    position: sticky; top: 0; z-index: 30; background: rgba(5, 7, 11, 0.96);
+    border-bottom: 1px solid var(--border); padding: 10px 20px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 10px; justify-content: space-between;
   }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .logo-dot { width: 14px; height: 14px; border-radius: 50%; background: var(--red); box-shadow: 0 0 14px var(--red); }
-  .brand h1 { font-size: 1.45rem; font-weight: 800; letter-spacing: 0.4px; }
-  .brand span { font-size: 0.78rem; color: var(--cyan); background: #0C1F38; border: 1px solid #1D4ED8; border-radius: 999px; padding: 3px 9px; font-weight: 700; }
-  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; flex: 1; justify-content: flex-end; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo-dot { width: 12px; height: 12px; border-radius: 50%; background: var(--red); box-shadow: 0 0 12px var(--red); }
+  .brand h1 { font-size: 1.25rem; font-weight: 800; letter-spacing: 0.3px; }
+  .ver-pill { font-size: 0.72rem; color: var(--cyan); background: #0C1F38; border: 1px solid #1D4ED8; border-radius: 999px; padding: 2px 8px; font-weight: 700; }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; flex: 1; justify-content: flex-end; }
   .search-in {
-    background: var(--panel); color: var(--fg); border: 2px solid var(--border); border-radius: 10px;
-    padding: 9px 14px; font-size: 1rem; min-width: 220px; max-width: 340px; flex: 1;
+    background: var(--panel); color: var(--fg); border: 2px solid var(--border); border-radius: 9px;
+    padding: 7px 12px; font-size: 0.92rem; min-width: 170px; max-width: 240px;
   }
   .search-in:focus { outline: none; border-color: var(--cyan); }
   .btn {
-    background: var(--card); color: var(--fg); border: 2px solid var(--border); border-radius: 10px;
-    padding: 9px 16px; font-size: 0.95rem; font-weight: 700; cursor: pointer; transition: transform 0.12s, border-color 0.12s, background 0.12s;
+    background: var(--card); color: var(--fg); border: 2px solid var(--border); border-radius: 9px;
+    padding: 7px 13px; font-size: 0.88rem; font-weight: 700; cursor: pointer;
+    transition: transform 0.12s, border-color 0.12s, box-shadow 0.12s; text-decoration: none; display: inline-flex; align-items: center; gap: 5px;
   }
-  .btn:hover, .btn:focus { outline: none; border-color: var(--cyan); transform: scale(1.04); }
+  .btn:hover, .btn:focus { outline: none; border-color: var(--cyan); box-shadow: 0 0 0 2px rgba(56,189,248,0.4); transform: scale(1.04); }
   .btn-red { background: var(--red); border-color: #F87171; color: #FFF; }
   .btn-cinema-on { background: #064E3B; border-color: var(--green); color: #A7F3D0; }
   .btn-amber { background: #78350F; border-color: var(--amber); color: #FEF3C7; }
-  main { padding: 18px 24px 60px; max-width: 1500px; margin: 0 auto; }
-  .folder-bar { display: flex; flex-wrap: wrap; gap: 9px; margin-bottom: 20px; }
-  .chip {
-    background: var(--panel); color: var(--sub); border: 2px solid var(--border); border-radius: 999px;
-    padding: 7px 16px; font-size: 0.92rem; font-weight: 700; cursor: pointer;
+  .btn-purple { background: #3B0764; border-color: #C084FC; color: #F3E8FF; }
+
+  .nav-bar {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    padding: 10px 20px 6px; max-width: 1520px; margin: 0 auto;
   }
-  .chip.active, .chip:focus { outline: none; background: var(--red); border-color: #FCA5A5; color: #FFF; }
-  section { margin-bottom: 28px; }
-  .sec-title { font-size: 1.2rem; font-weight: 800; margin-bottom: 12px; display: flex; align-items: center; gap: 10px; color: #E2E8F0; }
-  .sec-badge { font-size: 0.78rem; color: var(--cyan); background: #0C1F38; border-radius: 999px; padding: 2px 10px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(195px, 1fr)); gap: 18px; }
+  .tabs-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .tab-chip {
+    background: var(--panel); color: var(--sub); border: 2px solid var(--border); border-radius: 999px;
+    padding: 6px 15px; font-size: 0.9rem; font-weight: 700; cursor: pointer;
+    transition: transform 0.12s, border-color 0.12s;
+  }
+  .tab-chip.active { background: var(--red); border-color: #FCA5A5; color: #FFF; }
+  .tab-chip:focus { outline: none; border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(56,189,248,0.45); transform: scale(1.06); }
+  .sort-row { display: flex; gap: 6px; align-items: center; }
+  .sort-btn {
+    background: transparent; color: var(--sub); border: 1px solid var(--border); border-radius: 7px;
+    padding: 5px 10px; font-size: 0.78rem; font-weight: 700; cursor: pointer;
+  }
+  .sort-btn.active { background: #172554; color: #7DD3FC; border-color: #38BDF8; }
+  .sort-btn:focus { outline: none; border-color: var(--cyan); }
+
+  main { padding: 8px 20px 36px; max-width: 1520px; margin: 0 auto; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 14px; }
+  .grid-clips { grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); }
   .card {
-    background: var(--card); border: 3px solid transparent; border-radius: 14px; overflow: hidden;
-    cursor: pointer; transition: transform 0.15s, border-color 0.15s, box-shadow 0.15s; position: relative;
-    display: flex; flex-direction: column; text-align: left; color: inherit;
+    background: var(--card); border: 3px solid transparent; border-radius: 12px; overflow: hidden;
+    cursor: pointer; transition: transform 0.14s, border-color 0.14s, box-shadow 0.14s;
+    display: flex; flex-direction: column; text-align: left; color: inherit; position: relative;
   }
   .card:hover, .card:focus {
-    outline: none; transform: scale(1.045); border-color: var(--cyan);
-    box-shadow: 0 12px 32px rgba(56, 189, 248, 0.28); z-index: 4;
+    outline: none; transform: scale(1.055); border-color: var(--cyan);
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.35), 0 12px 28px rgba(0, 0, 0, 0.75); z-index: 5;
   }
   .thumb-wrap { position: relative; width: 100%; aspect-ratio: 2/3; background: #090D16; overflow: hidden; }
+  .card.is-clip .thumb-wrap { aspect-ratio: 16/9; }
   .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; object-position: center top; display: block; }
-  .card-cast { font-size: 0.76rem; color: #7DD3FC; margin-bottom: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .tag-row { position: absolute; top: 8px; left: 8px; right: 8px; display: flex; justify-content: space-between; gap: 6px; pointer-events: none; }
-  .tag { background: rgba(5, 7, 11, 0.86); border: 1px solid #334155; color: #E2E8F0; font-size: 0.72rem; font-weight: 800; padding: 2px 7px; border-radius: 6px; }
+  .tag-row { position: absolute; top: 6px; left: 6px; right: 6px; display: flex; justify-content: space-between; gap: 4px; pointer-events: none; }
+  .tag { background: rgba(5, 7, 11, 0.88); border: 1px solid #334155; color: #E2E8F0; font-size: 0.68rem; font-weight: 800; padding: 2px 6px; border-radius: 5px; }
   .tag-sub { color: #34D399; border-color: #065F46; }
+  .tag-fav { color: #FBBF24; border-color: #B45309; background: rgba(69, 26, 3, 0.9); }
   .tag-mkv { color: #FBBF24; border-color: #92400E; }
-  .prog-track { position: absolute; left: 0; right: 0; bottom: 0; height: 5px; background: rgba(255,255,255,0.2); }
+  .prog-track { position: absolute; left: 0; right: 0; bottom: 0; height: 5px; background: rgba(255,255,255,0.22); }
   .prog-fill { height: 100%; background: var(--red); }
-  .card-body { padding: 12px 14px; flex: 1; display: flex; flex-direction: column; justify-content: space-between; }
-  .card-title { font-size: 1.02rem; font-weight: 700; line-height: 1.3; margin-bottom: 6px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-  .card-meta { font-size: 0.8rem; color: var(--sub); display: flex; justify-content: space-between; gap: 8px; }
-  .empty-msg { padding: 28px; text-align: center; color: var(--sub); background: var(--panel); border-radius: 14px; border: 1px solid var(--border); font-size: 1.05rem; }
+  .card-body { padding: 8px 10px 9px; flex: 1; display: flex; flex-direction: column; justify-content: space-between; }
+  .card-title { font-size: 0.9rem; font-weight: 700; line-height: 1.25; margin-bottom: 3px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .card-cast { font-size: 0.71rem; color: #7DD3FC; margin-bottom: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card-meta { font-size: 0.72rem; color: var(--sub); display: flex; justify-content: space-between; gap: 6px; }
+  .empty-msg { padding: 32px; text-align: center; color: var(--sub); background: var(--panel); border-radius: 14px; border: 1px solid var(--border); font-size: 1rem; grid-column: 1 / -1; }
+  .hint-foot { margin-top: 16px; text-align: center; font-size: 0.78rem; color: #64748B; }
+
+  /* Movie Spotlight Detail Modal (1-screen, projector-remote friendly) */
+  #detailModal, #remoteHelpModal {
+    position: fixed; inset: 0; z-index: 60; background: rgba(2, 6, 14, 0.9);
+    display: none; align-items: center; justify-content: center; padding: 20px;
+  }
+  #detailModal.open, #remoteHelpModal.open { display: flex; }
+  .detail-box {
+    background: #0D1526; border: 2px solid #263B61; border-radius: 18px;
+    max-width: 780px; width: 100%; padding: 20px; display: flex; gap: 20px; align-items: flex-start;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.85);
+  }
+  .detail-poster { width: 190px; aspect-ratio: 2/3; border-radius: 12px; object-fit: cover; background: #05070B; flex-shrink: 0; border: 1px solid #334155; }
+  .detail-info { flex: 1; min-width: 0; }
+  .detail-title { font-size: 1.55rem; font-weight: 800; margin-bottom: 6px; }
+  .detail-cast { font-size: 0.95rem; color: #7DD3FC; margin-bottom: 8px; }
+  .detail-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+  .detail-actions { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 10px; }
+  .detail-actions .btn { padding: 10px 16px; font-size: 0.96rem; }
 
   /* Fullscreen Theater Player */
   #playerModal {
@@ -938,48 +1062,49 @@ THEATER_HTML = r"""<!DOCTYPE html>
     flex-direction: column; justify-content: space-between;
   }
   #playerModal.open { display: flex; }
-  #videoEl { width: 100%; height: 100%; background: #000; object-fit: contain; }
-  .p-top, .p-bottom {
-    position: absolute; left: 0; right: 0; z-index: 85; padding: 16px 24px;
-    transition: opacity 0.25s;
-  }
-  .p-top { top: 0; background: linear-gradient(180deg, rgba(0,0,0,0.92), transparent); display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
-  .p-bottom { bottom: 0; background: linear-gradient(0deg, rgba(0,0,0,0.95), transparent); }
+  #videoEl { width: 100%; height: 100%; background: #000; object-fit: contain; transition: filter 0.2s; }
+  body.pic-bright #videoEl { filter: brightness(1.18) contrast(1.08); }
+  body.pic-vivid #videoEl { filter: contrast(1.14) saturate(1.22); }
+  .p-top, .p-bottom { position: absolute; left: 0; right: 0; z-index: 85; padding: 14px 22px; transition: opacity 0.25s; }
+  .p-top { top: 0; background: linear-gradient(180deg, rgba(0,0,0,0.92), transparent); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .p-bottom { bottom: 0; background: linear-gradient(0deg, rgba(0,0,0,0.96), transparent); }
   #playerModal.idle .p-top, #playerModal.idle .p-bottom { opacity: 0; pointer-events: none; }
-  .p-title { font-size: 1.35rem; font-weight: 800; }
-  .p-sub-meta { font-size: 0.86rem; color: #CBD5E1; margin-top: 2px; }
-  .p-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .p-title { font-size: 1.3rem; font-weight: 800; }
+  .p-sub-meta { font-size: 0.84rem; color: #CBD5E1; margin-top: 2px; }
+  .p-actions { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
   .seek-row { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
   .seek-bar { flex: 1; height: 10px; accent-color: var(--red); cursor: pointer; }
-  .time-lbl { font-size: 0.95rem; font-weight: 700; min-width: 118px; text-align: center; font-variant-numeric: tabular-nums; }
-  .ctrl-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
-  .ctrl-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .time-lbl { font-size: 0.94rem; font-weight: 700; min-width: 108px; text-align: center; font-variant-numeric: tabular-nums; }
+  .ctrl-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .ctrl-group { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
   .mkv-banner {
-    position: absolute; top: 76px; left: 50%; transform: translateX(-50%); z-index: 88;
-    background: rgba(120, 53, 15, 0.94); border: 2px solid var(--amber); color: #FEF3C7;
-    padding: 10px 18px; border-radius: 12px; font-size: 0.94rem; display: none; align-items: center; gap: 12px; max-width: 92%;
+    position: absolute; top: 72px; left: 50%; transform: translateX(-50%); z-index: 88;
+    background: rgba(120, 53, 15, 0.95); border: 2px solid var(--amber); color: #FEF3C7;
+    padding: 9px 16px; border-radius: 12px; font-size: 0.9rem; display: none; align-items: center; gap: 10px; max-width: 92%;
   }
   .mkv-banner.show { display: flex; flex-wrap: wrap; }
   .next-up {
-    position: absolute; right: 26px; bottom: 132px; z-index: 88;
-    background: rgba(14, 20, 32, 0.95); border: 2px solid var(--cyan); border-radius: 14px;
-    padding: 14px 18px; display: none; max-width: 360px;
+    position: absolute; right: 24px; bottom: 128px; z-index: 88;
+    background: rgba(14, 20, 32, 0.96); border: 2px solid var(--cyan); border-radius: 14px;
+    padding: 13px 16px; display: none; max-width: 340px;
   }
   .next-up.show { display: block; }
   #toast {
-    position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); z-index: 99;
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 99;
     background: #0F172A; color: var(--cyan); border: 2px solid var(--cyan);
-    padding: 10px 20px; border-radius: 999px; font-size: 0.95rem; font-weight: 700;
+    padding: 9px 18px; border-radius: 999px; font-size: 0.92rem; font-weight: 700;
     opacity: 0; pointer-events: none; transition: opacity 0.2s;
   }
   #toast.show { opacity: 1; }
-
-  /* Adjustable big-screen projector subtitle sizes */
-  video::cue { background: rgba(0, 0, 0, 0.72); color: #FFFFFF; text-shadow: 0 2px 4px #000; }
+  video::cue { background: rgba(0, 0, 0, 0.74); color: #FFFFFF; text-shadow: 0 2px 4px #000; }
   body.sub-sm video::cue { font-size: 1.05rem; }
   body.sub-md video::cue { font-size: 1.45rem; }
   body.sub-lg video::cue { font-size: 1.95rem; }
   body.sub-xl video::cue { font-size: 2.5rem; }
+  @media (max-width: 640px) {
+    .detail-box { flex-direction: column; align-items: center; text-align: center; }
+    .detail-poster { width: 150px; }
+  }
 </style>
 </head>
 <body class="sub-lg">
@@ -987,36 +1112,70 @@ THEATER_HTML = r"""<!DOCTYPE html>
     <div class="brand">
       <div class="logo-dot"></div>
       <h1>VickyHome Cinema</h1>
-      <span>v__VERSION__</span>
+      <span class="ver-pill">v__VERSION__</span>
     </div>
-    <div class="toolbar">
-      <input type="text" id="searchBox" class="search-in" placeholder="Search movies & shows..." oninput="renderLibrary()" />
+    <div class="toolbar" id="topBar">
+      <input type="text" id="searchBox" class="search-in" placeholder="Search..." oninput="renderGrid()" />
+      <button class="btn btn-purple" onclick="surpriseMe()">Surprise Me</button>
+      <button class="btn" onclick="openRemoteHelp()">Phone Remote</button>
       <button id="btnCinemaMode" class="btn" onclick="toggleCinemaMode()">Cinema Mode: OFF</button>
       <button class="btn" onclick="refreshPosters()">Posters</button>
       <button class="btn" onclick="loadLibrary(true)">Refresh</button>
-      <a class="btn" id="lnkFiles" style="text-decoration:none;" target="_blank">FileBrowser</a>
+      <a class="btn" id="lnkFiles" target="_blank">Files</a>
     </div>
   </header>
 
+  <div class="nav-bar">
+    <div class="tabs-row" id="tabsRow"></div>
+    <div class="sort-row" id="sortRow">
+      <button class="sort-btn active" id="st-default" onclick="setSort('default')">Default</button>
+      <button class="sort-btn" id="st-az" onclick="setSort('az')">A-Z</button>
+      <button class="sort-btn" id="st-new" onclick="setSort('new')">Newest</button>
+      <button class="sort-btn" id="st-unwatched" onclick="setSort('unwatched')">Unwatched</button>
+    </div>
+  </div>
+
   <main>
-    <div class="folder-bar" id="folderBar"></div>
-
-    <section id="secContinue" style="display:none;">
-      <div class="sec-title">Continue Watching <span class="sec-badge" id="cntContinue">0</span></div>
-      <div class="grid" id="gridContinue"></div>
-    </section>
-
-    <section id="secUsb" style="display:none;">
-      <div class="sec-title">USB Drive Movies <span class="sec-badge" id="cntUsb">0</span></div>
-      <div class="grid" id="gridUsb"></div>
-    </section>
-
-    <section>
-      <div class="sec-title"><span id="libHeading">All Movies &amp; Videos</span> <span class="sec-badge" id="cntAll">0</span></div>
-      <div class="grid" id="gridAll"></div>
-    </section>
+    <div class="grid" id="mainGrid"></div>
+    <div class="hint-foot">Remote D-Pad: Arrows Navigate &bull; OK/Enter Select &bull; Back/Esc Close &bull; Phone Remote: <b id="remoteUrlFoot"></b></div>
   </main>
 
+  <!-- Movie Preview Modal -->
+  <div id="detailModal" onclick="if(event.target===this) closeDetail()">
+    <div class="detail-box">
+      <img id="dtPoster" class="detail-poster" src="" alt="" />
+      <div class="detail-info">
+        <div class="detail-title" id="dtTitle">Movie</div>
+        <div class="detail-cast" id="dtCast"></div>
+        <div class="detail-pills" id="dtPills"></div>
+        <div class="detail-actions">
+          <button class="btn btn-red" id="dtPlayBtn" onclick="playDetailMovie(false)">Play Now</button>
+          <button class="btn" id="dtRestartBtn" style="display:none;" onclick="playDetailMovie(true)">Start Over</button>
+          <button class="btn btn-amber" id="dtFavBtn" onclick="toggleDetailFavorite()">Favorite</button>
+          <button class="btn btn-purple" id="dtRollBtn" style="display:none;" onclick="surpriseMe()">Roll Again</button>
+          <a class="btn" id="dtVlcBtn">Open in VLC</a>
+          <a class="btn" id="dtMxBtn">MX Player</a>
+          <button class="btn" onclick="closeDetail()">Back</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Phone Remote Info Modal -->
+  <div id="remoteHelpModal" onclick="if(event.target===this) closeRemoteHelp()">
+    <div class="detail-box" style="max-width:520px;flex-direction:column;text-align:center;align-items:center;">
+      <div class="detail-title" style="color:#38BDF8;">Phone-as-Projector Remote</div>
+      <p style="color:#CBD5E1;font-size:0.98rem;line-height:1.5;">Open this address on your phone browser to pick movies, Play/Pause, Seek, Boost Audio, or set a Sleep Timer wirelessly:</p>
+      <div id="remoteUrlBig" style="background:#05070B;border:2px solid #38BDF8;border-radius:12px;padding:12px 18px;font-size:1.15rem;font-weight:800;color:#7DD3FC;margin:8px 0;word-break:break-all;"></div>
+      <p style="color:#94A3B8;font-size:0.86rem;">Tip: You can also control Cinema from Telegram using <b>/cinema</b> or <b>/menu</b>!</p>
+      <div class="detail-actions" style="justify-content:center;">
+        <a class="btn btn-red" id="openRemoteSelf" target="_blank">Open Remote Here</a>
+        <button class="btn" onclick="closeRemoteHelp()">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Fullscreen Theater Player -->
   <div id="playerModal" onmousemove="wakeControls()" onclick="wakeControls()">
     <div class="p-top">
       <div>
@@ -1024,25 +1183,25 @@ THEATER_HTML = r"""<!DOCTYPE html>
         <div class="p-sub-meta" id="pMeta">--</div>
       </div>
       <div class="p-actions">
-        <a class="btn btn-amber" id="btnVlc" style="text-decoration:none;">Open in VLC</a>
-        <a class="btn btn-amber" id="btnMx" style="text-decoration:none;">MX Player</a>
-        <a class="btn" id="btnM3u" style="text-decoration:none;">.m3u</a>
+        <a class="btn btn-amber" id="btnVlc">VLC</a>
+        <a class="btn btn-amber" id="btnMx">MX Player</a>
+        <a class="btn" id="btnM3u">.m3u</a>
         <button class="btn" onclick="copyStreamUrl()">Copy URL</button>
         <button class="btn btn-red" onclick="closePlayer()">Back (Esc)</button>
       </div>
     </div>
 
     <div class="mkv-banner" id="mkvBanner">
-      <span>No video or audio in browser? This file may use MKV/HEVC/AC3 — tap <b>Open in VLC</b> or <b>MX Player</b> above for smooth hardware playback!</span>
+      <span>Browser can't decode MKV/AC3? Tap <b>VLC</b> or <b>MX Player</b> above for smooth hardware playback!</span>
       <button class="btn" onclick="document.getElementById('mkvBanner').classList.remove('show')">OK</button>
     </div>
 
     <video id="videoEl" playsinline preload="metadata" crossorigin="anonymous"></video>
 
     <div class="next-up" id="nextUpBox">
-      <div style="font-size:0.8rem;color:#38BDF8;font-weight:800;margin-bottom:4px;">NEXT IN FOLDER</div>
-      <div id="nextUpTitle" style="font-size:1rem;font-weight:700;margin-bottom:10px;">--</div>
-      <button class="btn btn-red" onclick="playNextInFolder()">Play Next Now</button>
+      <div style="font-size:0.78rem;color:#38BDF8;font-weight:800;margin-bottom:4px;">NEXT IN FOLDER</div>
+      <div id="nextUpTitle" style="font-size:0.98rem;font-weight:700;margin-bottom:9px;">--</div>
+      <button class="btn btn-red" onclick="playNextInFolder()">Play Next</button>
     </div>
 
     <div class="p-bottom">
@@ -1053,18 +1212,21 @@ THEATER_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="ctrl-row">
         <div class="ctrl-group">
-          <button class="btn btn-red" id="btnPlay" onclick="togglePlay()">Pause</button>
+          <button class="btn btn-red" id="btnPlay" onclick="playVideo()">Play</button>
+          <button class="btn" id="btnPause" onclick="pauseVideo()">Pause</button>
           <button class="btn" onclick="seekBy(-15)">-15s</button>
           <button class="btn" onclick="seekBy(15)">+15s</button>
           <button class="btn" onclick="seekBy(60)">+1m</button>
           <button class="btn" id="btnNextEp" style="display:none;" onclick="playNextInFolder()">Next &gt;&gt;</button>
         </div>
         <div class="ctrl-group">
+          <button class="btn" id="btnBoost" onclick="cycleAudioBoost()">Audio: 100%</button>
+          <button class="btn" id="btnPic" onclick="cyclePicture()">Pic: Normal</button>
+          <button class="btn" id="btnSleep" onclick="cycleSleepTimer()">Sleep: Off</button>
           <button class="btn" id="btnSub" onclick="cycleSubtitles()">Sub: Off</button>
           <button class="btn" id="btnSubSz" onclick="cycleSubSize()">Size: L</button>
           <button class="btn" id="btnSpeed" onclick="cycleSpeed()">1.0x</button>
-          <button class="btn" onclick="clearCurrentProgress()">Reset Resume</button>
-          <button class="btn" onclick="toggleFullscreen()">Fullscreen (F)</button>
+          <button class="btn" onclick="toggleFullscreen()">Full (F)</button>
         </div>
       </div>
     </div>
@@ -1074,15 +1236,40 @@ THEATER_HTML = r"""<!DOCTYPE html>
 
 <script>
   const host = window.location.hostname || "192.168.1.100";
+  const remoteUrl = window.location.origin + "/remote";
   document.getElementById("lnkFiles").href = "http://" + host + ":8080/";
+  document.getElementById("remoteUrlFoot").textContent = remoteUrl;
+  document.getElementById("remoteUrlBig").textContent = remoteUrl;
+  document.getElementById("openRemoteSelf").href = remoteUrl;
 
-  let libData = { items: [], continue_watching: [], usb_movies: [], folders: [], cinema_mode: false };
-  let activeFolder = "ALL";
+  let libData = { items: [], continue_watching: [], favorites: [], usb_movies: [], folders: [], cinema_mode: false };
+  let activeTab = "movies";
+  let sortMode = "default";
+  let detailItem = null;
+  let detailFromSurprise = false;
   let currentItem = null;
   let nextItem = null;
   let progressTimer = null;
   let idleTimer = null;
   let toastTimer = null;
+  let posterBust = "&p=20";
+  let lastCmdId = 0;
+
+  // Audio Boost (WebAudio GainNode up to 200% for quiet projector speakers)
+  const boostLevels = [1.0, 1.5, 2.0];
+  let boostIdx = 0;
+  let audioCtx = null, gainNode = null, srcNode = null;
+
+  // Picture modes
+  const picClasses = ["", "pic-bright", "pic-vivid"];
+  const picLabels = ["Normal", "Bright", "Vivid"];
+  let picIdx = 0;
+
+  // Sleep Timer
+  const sleepOpts = [0, 30, 60, 90];
+  let sleepIdx = 0;
+  let sleepEndsAt = 0;
+
   const subSizes = ["sub-sm", "sub-md", "sub-lg", "sub-xl"];
   const subSizeLabels = ["S", "M", "L", "XL"];
   let subSizeIdx = 2;
@@ -1091,24 +1278,21 @@ THEATER_HTML = r"""<!DOCTYPE html>
 
   const videoEl = document.getElementById("videoEl");
   const playerModal = document.getElementById("playerModal");
+  const detailModal = document.getElementById("detailModal");
+  const remoteHelpModal = document.getElementById("remoteHelpModal");
 
-  function esc(s) {
-    return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-  }
+  function esc(s) { return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
   function fmtTime(sec) {
     sec = Math.max(0, Math.floor(sec || 0));
-    const h = Math.floor(sec / 3600);
-    const m = Math.floor((sec % 3600) / 60);
-    const s = sec % 60;
-    if (h > 0) return h + ":" + String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
-    return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    return h > 0 ? (h + ":" + String(m).padStart(2,"0") + ":" + String(s).padStart(2,"0")) : (String(m).padStart(2,"0") + ":" + String(s).padStart(2,"0"));
   }
   function showToast(msg) {
     const el = document.getElementById("toast");
     el.textContent = msg;
     el.classList.add("show");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove("show"), 2500);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2400);
   }
   function updateCinemaBtn() {
     const b = document.getElementById("btnCinemaMode");
@@ -1118,8 +1302,7 @@ THEATER_HTML = r"""<!DOCTYPE html>
   function toggleCinemaMode(forceVal) {
     const want = (typeof forceVal === "boolean") ? forceVal : !libData.cinema_mode;
     fetch("/api/cinema_mode", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
+      method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({enabled: want, title: currentItem ? currentItem.title : ""})
     }).then(r => r.json()).then(res => {
       libData.cinema_mode = !!res.cinema_mode;
@@ -1127,97 +1310,153 @@ THEATER_HTML = r"""<!DOCTYPE html>
       showToast(res.status || "Cinema Mode updated");
     }).catch(() => showToast("Could not update Cinema Mode"));
   }
+  function refreshPosters() {
+    fetch("/api/posters/refresh", { method: "POST" }).then(r => r.json()).then(res => {
+      posterBust = "&p=" + Date.now();
+      showToast(res.status || "Refreshing posters...");
+      loadLibrary(true);
+    }).catch(() => showToast("Poster refresh failed"));
+  }
+  function openRemoteHelp() { remoteHelpModal.classList.add("open"); }
+  function closeRemoteHelp() { remoteHelpModal.classList.remove("open"); }
 
   function loadLibrary(force) {
-    fetch("/api/library" + (force ? "?refresh=1" : ""))
-      .then(r => r.json())
-      .then(d => {
-        libData = d;
-        updateCinemaBtn();
-        renderFolders();
-        renderLibrary();
-        if (force) showToast("Library refreshed (" + (d.total || 0) + " videos)");
-      }).catch(() => showToast("Failed to load library"));
+    fetch("/api/library" + (force ? "?refresh=1" : "")).then(r => r.json()).then(d => {
+      libData = d;
+      if (activeTab === "movies" && !(d.movies_count > 0) && (d.total > 0)) activeTab = "all";
+      updateCinemaBtn();
+      renderTabs();
+      renderGrid();
+      if (force) showToast("Loaded " + (d.movies_count || 0) + " movies");
+    }).catch(() => showToast("Failed to load library"));
   }
 
-  function renderFolders() {
-    const bar = document.getElementById("folderBar");
-    const chips = [{ name: "ALL", label: "All (" + (libData.total || 0) + ")" }];
-    (libData.folders || []).forEach(f => chips.push({ name: f.name, label: f.name + " (" + f.count + ")" }));
-    bar.innerHTML = chips.map(c =>
-      '<button class="chip ' + (activeFolder === c.name ? 'active' : '') + '" onclick="selectFolder(' + JSON.stringify(c.name) + ')">' + esc(c.label) + '</button>'
+  function renderTabs() {
+    const moviesCnt = libData.movies_count || 0;
+    const contCnt = (libData.continue_watching || []).length;
+    const favCnt = (libData.favorites || []).length;
+    const usbCnt = (libData.usb_movies || []).length;
+    const clipsCnt = libData.clips_count || 0;
+    const tabs = [{ id: "movies", label: "Movies (" + moviesCnt + ")" }];
+    if (contCnt > 0) tabs.push({ id: "continue", label: "Continue (" + contCnt + ")" });
+    tabs.push({ id: "favorites", label: "Favorites (" + favCnt + ")" });
+    if (usbCnt > 0) tabs.push({ id: "usb", label: "USB Drive (" + usbCnt + ")" });
+    if (clipsCnt > 0) tabs.push({ id: "clips", label: "Personal Clips (" + clipsCnt + ")" });
+    tabs.push({ id: "all", label: "All (" + (libData.total || 0) + ")" });
+
+    document.getElementById("tabsRow").innerHTML = tabs.map(t =>
+      '<button class="tab-chip ' + (activeTab === t.id ? 'active' : '') + '" data-tab="' + t.id + '" onclick="selectTab(\'' + t.id + '\')">' + esc(t.label) + '</button>'
     ).join("");
   }
-  function selectFolder(name) {
-    activeFolder = name;
-    renderFolders();
-    renderLibrary();
+  function selectTab(id) {
+    activeTab = id;
+    renderTabs();
+    renderGrid();
+  }
+  function setSort(mode) {
+    sortMode = mode;
+    ["default", "az", "new", "unwatched"].forEach(m => {
+      document.getElementById("st-" + m).classList.toggle("active", m === mode);
+    });
+    renderGrid();
   }
 
-  let posterBust = "&p=2";
-  function refreshPosters() {
-    fetch("/api/posters/refresh", { method: "POST" })
-      .then(r => r.json())
-      .then(res => {
-        posterBust = "&p=" + Date.now();
-        showToast(res.status || "Refreshing posters...");
-        loadLibrary(true);
-      }).catch(() => showToast("Poster refresh failed"));
+  function getVisibleItems() {
+    const q = (document.getElementById("searchBox").value || "").trim().toLowerCase();
+    let list = [];
+    if (activeTab === "continue") list = list.concat(libData.continue_watching || []);
+    else if (activeTab === "favorites") list = list.concat(libData.favorites || []);
+    else if (activeTab === "usb") list = list.concat(libData.usb_movies || []);
+    else if (activeTab === "clips") list = (libData.items || []).filter(i => i.is_clip);
+    else if (activeTab === "movies") list = (libData.items || []).filter(i => !i.is_clip);
+    else list = list.concat(libData.items || []);
+
+    if (q) list = list.filter(i => i.title.toLowerCase().includes(q) || (i.cast || "").toLowerCase().includes(q) || i.folder.toLowerCase().includes(q));
+    if (sortMode === "az") list.sort((a, b) => a.title.localeCompare(b.title));
+    else if (sortMode === "new") list.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
+    else if (sortMode === "unwatched") list = list.filter(i => !i.watched);
+    return list;
   }
+
   function cardHtml(it) {
     const thumb = "/thumb?path=" + encodeURIComponent(it.rel) + posterBust;
-    const subTag = (it.subtitles && it.subtitles.length) ? '<span class="tag tag-sub">CC ' + it.subtitles.length + '</span>' : '';
+    const rightTags = (it.favorite ? '<span class="tag tag-fav">FAV</span>' : '') +
+      ((it.subtitles && it.subtitles.length) ? '<span class="tag tag-sub">CC</span>' : '');
     const extCls = it.browser_friendly ? '' : ' tag-mkv';
     const prog = it.percent > 0 ? '<div class="prog-track"><div class="prog-fill" style="width:' + it.percent + '%"></div></div>' : '';
     const resTxt = it.position >= 15 && !it.watched ? ('Resume ' + fmtTime(it.position)) : (it.watched ? 'Watched' : it.size_str);
     const castHtml = it.cast ? '<div class="card-cast">' + esc(it.cast) + '</div>' : '';
-    return '<button class="card" data-rel="' + esc(it.rel) + '" onclick="openItemByRel(this.dataset.rel)">' +
+    return '<button class="card ' + (it.is_clip ? 'is-clip' : '') + '" data-rel="' + esc(it.rel) + '" onclick="openDetailByRel(this.dataset.rel)">' +
       '<div class="thumb-wrap"><img loading="lazy" src="' + thumb + '" alt="" />' +
-      '<div class="tag-row"><span class="tag' + extCls + '">' + esc(it.ext) + '</span>' + subTag + '</div>' + prog + '</div>' +
+      '<div class="tag-row"><span class="tag' + extCls + '">' + esc(it.ext) + '</span><span style="display:flex;gap:4px;">' + rightTags + '</span></div>' + prog + '</div>' +
       '<div class="card-body"><div class="card-title">' + esc(it.title) + '</div>' + castHtml +
       '<div class="card-meta"><span>' + esc(it.folder) + '</span><span>' + esc(resTxt) + '</span></div></div></button>';
   }
 
-  function renderLibrary() {
-    const q = (document.getElementById("searchBox").value || "").trim().toLowerCase();
-    const cont = (libData.continue_watching || []).filter(i => !q || i.title.toLowerCase().includes(q));
-    const secC = document.getElementById("secContinue");
-    if (cont.length && activeFolder === "ALL" && !q) {
-      secC.style.display = "block";
-      document.getElementById("cntContinue").textContent = cont.length;
-      document.getElementById("gridContinue").innerHTML = cont.map(cardHtml).join("");
-    } else {
-      secC.style.display = "none";
-    }
-
-    const usb = (libData.usb_movies || []).filter(i => !q || i.title.toLowerCase().includes(q));
-    const secU = document.getElementById("secUsb");
-    if (usb.length && activeFolder === "ALL" && !q) {
-      secU.style.display = "block";
-      document.getElementById("cntUsb").textContent = usb.length;
-      document.getElementById("gridUsb").innerHTML = usb.map(cardHtml).join("");
-    } else {
-      secU.style.display = "none";
-    }
-
-    let items = (libData.items || []).filter(i => {
-      if (activeFolder !== "ALL" && i.folder !== activeFolder) return false;
-      if (q && !i.title.toLowerCase().includes(q) && !i.folder.toLowerCase().includes(q)) return false;
-      return true;
-    });
-    document.getElementById("libHeading").textContent = activeFolder === "ALL" ? "All Movies & Videos" : activeFolder;
-    document.getElementById("cntAll").textContent = items.length;
-    const grid = document.getElementById("gridAll");
+  function renderGrid() {
+    const items = getVisibleItems();
+    const grid = document.getElementById("mainGrid");
+    grid.className = "grid" + (activeTab === "clips" ? " grid-clips" : "");
     if (!items.length) {
-      grid.innerHTML = '<div class="empty-msg" style="grid-column:1/-1;">No videos found in ' + esc(libData.media_root || "/home/shared") + '. Upload movies via FileBrowser (:8080), Copyparty (:3923), Samba, or plug in a USB drive!</div>';
-    } else {
-      grid.innerHTML = items.map(cardHtml).join("");
+      grid.innerHTML = '<div class="empty-msg">No videos in this view. Try another tab or upload to /home/shared/Movies!</div>';
+      return;
     }
+    grid.innerHTML = items.map(cardHtml).join("");
   }
 
-  function openItemByRel(rel) {
+  function openDetailByRel(rel, fromSurprise) {
     const it = (libData.items || []).find(x => x.rel === rel);
-    if (it) openPlayer(it);
+    if (!it) return;
+    detailItem = it;
+    detailFromSurprise = !!fromSurprise;
+    document.getElementById("dtPoster").src = "/thumb?path=" + encodeURIComponent(it.rel) + posterBust;
+    document.getElementById("dtTitle").textContent = it.title;
+    document.getElementById("dtCast").textContent = it.cast || (it.folder + " • " + it.filename);
+    const pills = [it.folder, it.ext, it.size_str];
+    if (it.subtitles && it.subtitles.length) pills.push(it.subtitles.length + " Subtitle(s)");
+    if (it.watched) pills.push("Watched");
+    document.getElementById("dtPills").innerHTML = pills.map(p => '<span class="tag">' + esc(p) + '</span>').join("");
+
+    const hasResume = it.position >= 15 && !it.watched;
+    document.getElementById("dtPlayBtn").textContent = hasResume ? ("Resume (" + fmtTime(it.position) + ")") : "Play Now";
+    document.getElementById("dtRestartBtn").style.display = hasResume ? "inline-flex" : "none";
+    document.getElementById("dtFavBtn").textContent = it.favorite ? "Unfavorite" : "Favorite";
+    document.getElementById("dtRollBtn").style.display = detailFromSurprise ? "inline-flex" : "none";
+
+    const fullUrl = window.location.origin + "/stream?path=" + encodeURIComponent(it.rel);
+    const stripped = fullUrl.replace(/^https?:\/\//, "");
+    document.getElementById("dtVlcBtn").href = "intent://" + stripped + "#Intent;scheme=http;type=video/*;package=org.videolan.vlc;end";
+    document.getElementById("dtMxBtn").href = "intent://" + stripped + "#Intent;scheme=http;type=video/*;package=com.mxtech.videoplayer.ad;S.title=" + encodeURIComponent(it.title) + ";end";
+
+    detailModal.classList.add("open");
+    setTimeout(() => document.getElementById("dtPlayBtn").focus(), 40);
+  }
+  function closeDetail() { detailModal.classList.remove("open"); }
+  function playDetailMovie(fromStart) {
+    if (!detailItem) return;
+    const target = detailItem;
+    closeDetail();
+    openPlayer(target, fromStart);
+  }
+  function toggleDetailFavorite() {
+    if (!detailItem) return;
+    fetch("/api/favorites", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ path: detailItem.rel })
+    }).then(r => r.json()).then(res => {
+      detailItem.favorite = !!res.favorite;
+      document.getElementById("dtFavBtn").textContent = detailItem.favorite ? "Unfavorite" : "Favorite";
+      showToast(detailItem.favorite ? "Added to Favorites" : "Removed from Favorites");
+      loadLibrary(false);
+    }).catch(() => {});
+  }
+  function surpriseMe() {
+    const movies = (libData.items || []).filter(i => !i.is_clip);
+    const pool = movies.filter(i => !i.watched);
+    const src = pool.length ? pool : (movies.length ? movies : (libData.items || []));
+    if (!src.length) { showToast("No movies found"); return; }
+    const pick = src[Math.floor(Math.random() * src.length)];
+    openDetailByRel(pick.rel, true);
   }
 
   function findNextInFolder(it) {
@@ -1226,38 +1465,78 @@ THEATER_HTML = r"""<!DOCTYPE html>
     return (idx >= 0 && idx + 1 < same.length) ? same[idx + 1] : null;
   }
 
-  function openPlayer(it) {
+  function ensureAudioBoostGraph() {
+    if (audioCtx) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    try {
+      audioCtx = new AC();
+      srcNode = audioCtx.createMediaElementSource(videoEl);
+      gainNode = audioCtx.createGain();
+      gainNode.gain.value = boostLevels[boostIdx];
+      srcNode.connect(gainNode);
+      gainNode.connect(audioCtx.destination);
+    } catch (e) { audioCtx = null; }
+  }
+  function setAudioBoost(val) {
+    const idx = boostLevels.indexOf(val);
+    if (idx >= 0) boostIdx = idx;
+    if (boostLevels[boostIdx] > 1.0) ensureAudioBoostGraph();
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    if (gainNode) gainNode.gain.value = boostLevels[boostIdx];
+    const pct = Math.round(boostLevels[boostIdx] * 100);
+    document.getElementById("btnBoost").textContent = "Audio: " + pct + "%";
+    showToast("Dialogue Boost: " + pct + "%");
+  }
+  function cycleAudioBoost() {
+    boostIdx = (boostIdx + 1) % boostLevels.length;
+    setAudioBoost(boostLevels[boostIdx]);
+  }
+
+  function cyclePicture() {
+    if (picClasses[picIdx]) document.body.classList.remove(picClasses[picIdx]);
+    picIdx = (picIdx + 1) % picClasses.length;
+    if (picClasses[picIdx]) document.body.classList.add(picClasses[picIdx]);
+    document.getElementById("btnPic").textContent = "Pic: " + picLabels[picIdx];
+    showToast("Picture: " + picLabels[picIdx]);
+  }
+
+  function setSleepMinutes(mins) {
+    mins = parseInt(mins || 0, 10);
+    sleepEndsAt = mins > 0 ? (Date.now() + mins * 60000) : 0;
+    document.getElementById("btnSleep").textContent = mins > 0 ? ("Sleep: " + mins + "m") : "Sleep: Off";
+    showToast(mins > 0 ? ("Sleep timer set: " + mins + " mins") : "Sleep timer off");
+  }
+  function cycleSleepTimer() {
+    sleepIdx = (sleepIdx + 1) % sleepOpts.length;
+    setSleepMinutes(sleepOpts[sleepIdx]);
+  }
+
+  function openPlayer(it, fromStart) {
     currentItem = it;
     nextItem = findNextInFolder(it);
     const streamPath = "/stream?path=" + encodeURIComponent(it.rel);
     const fullUrl = window.location.origin + streamPath;
+    const castPart = it.cast ? ("  •  " + it.cast) : "";
 
     document.getElementById("pTitle").textContent = it.title;
-    const castPart = it.cast ? ("  •  " + it.cast) : "";
     document.getElementById("pMeta").textContent = it.folder + "  •  " + it.ext + "  •  " + it.size_str + castPart;
     document.getElementById("btnM3u").href = "/playlist.m3u?path=" + encodeURIComponent(it.rel);
 
-    // Android Projector / TV hardware player deep-links (zero server CPU transcoding!)
     const stripped = fullUrl.replace(/^https?:\/\//, "");
     document.getElementById("btnVlc").href = "intent://" + stripped + "#Intent;scheme=http;type=video/*;package=org.videolan.vlc;end";
     document.getElementById("btnMx").href = "intent://" + stripped + "#Intent;scheme=http;type=video/*;package=com.mxtech.videoplayer.ad;S.title=" + encodeURIComponent(it.title) + ";end";
 
-    const mkvBan = document.getElementById("mkvBanner");
-    mkvBan.classList.toggle("show", !it.browser_friendly);
-
-    const btnNext = document.getElementById("btnNextEp");
-    btnNext.style.display = nextItem ? "inline-block" : "none";
+    document.getElementById("mkvBanner").classList.toggle("show", !it.browser_friendly);
+    document.getElementById("btnNextEp").style.display = nextItem ? "inline-flex" : "none";
     document.getElementById("nextUpBox").classList.remove("show");
 
-    // Clear old tracks and load video + .srt/.vtt subtitles
     videoEl.pause();
     videoEl.innerHTML = "";
     videoEl.src = streamPath;
     (it.subtitles || []).forEach((s, idx) => {
       const tr = document.createElement("track");
-      tr.kind = "subtitles";
-      tr.label = s.label || ("Sub " + (idx + 1));
-      tr.srclang = "en";
+      tr.kind = "subtitles"; tr.label = s.label || ("Sub " + (idx + 1)); tr.srclang = "en";
       tr.src = "/subtitle?path=" + encodeURIComponent(s.rel);
       if (idx === 0) tr.default = true;
       videoEl.appendChild(tr);
@@ -1267,22 +1546,20 @@ THEATER_HTML = r"""<!DOCTYPE html>
     playerModal.classList.add("open");
     wakeControls();
 
-    const resumePos = (it.position >= 15 && !it.watched) ? it.position : 0;
+    const resumePos = (!fromStart && it.position >= 15 && !it.watched) ? it.position : 0;
     videoEl.onloadedmetadata = () => {
       document.getElementById("tDur").textContent = fmtTime(videoEl.duration);
       if (resumePos > 0 && resumePos < (videoEl.duration - 10)) {
         videoEl.currentTime = resumePos;
         showToast("Resumed at " + fmtTime(resumePos));
       }
-      if (videoEl.textTracks && videoEl.textTracks.length > 0) {
-        videoEl.textTracks[0].mode = "showing";
-      }
+      if (videoEl.textTracks && videoEl.textTracks.length > 0) videoEl.textTracks[0].mode = "showing";
       updateSubButton();
-      videoEl.play().catch(() => {});
+      playVideo();
     };
     videoEl.onerror = () => {
-      mkvBan.classList.add("show");
-      showToast("Browser could not decode this video — use Open in VLC or MX Player");
+      document.getElementById("mkvBanner").classList.add("show");
+      showToast("Use VLC or MX Player for this codec");
     };
     videoEl.onended = () => {
       saveProgressNow();
@@ -1294,6 +1571,7 @@ THEATER_HTML = r"""<!DOCTYPE html>
 
     clearInterval(progressTimer);
     progressTimer = setInterval(saveProgressNow, 10000);
+    reportPlayerState();
   }
 
   function closePlayer() {
@@ -1303,80 +1581,55 @@ THEATER_HTML = r"""<!DOCTYPE html>
     videoEl.removeAttribute("src");
     videoEl.load();
     playerModal.classList.remove("open", "idle");
-    if (document.fullscreenElement && document.exitFullscreen) {
-      document.exitFullscreen().catch(() => {});
-    }
+    if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
     currentItem = null;
+    sleepEndsAt = 0;
+    reportPlayerState();
     loadLibrary(false);
   }
-
-  function playNextInFolder() {
-    if (nextItem) openPlayer(nextItem);
+  function playNextInFolder() { if (nextItem) openPlayer(nextItem, true); }
+  function playVideo() {
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    videoEl.play().catch(() => {});
+    reportPlayerState();
   }
-
-  function saveProgressNow() {
-    if (!currentItem || !videoEl.duration || isNaN(videoEl.duration)) return;
-    fetch("/api/progress", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ path: currentItem.rel, position: videoEl.currentTime || 0, duration: videoEl.duration || 0 })
-    }).catch(() => {});
+  function pauseVideo() {
+    videoEl.pause();
+    reportPlayerState();
   }
-
-  function clearCurrentProgress() {
-    if (!currentItem) return;
-    fetch("/api/progress/clear", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({ path: currentItem.rel })
-    }).then(() => {
-      videoEl.currentTime = 0;
-      showToast("Resume position reset");
-    }).catch(() => {});
-  }
-
-  function togglePlay() {
-    if (videoEl.paused) videoEl.play().catch(() => {});
-    else videoEl.pause();
-  }
+  function togglePlay() { if (videoEl.paused) playVideo(); else pauseVideo(); }
   function seekBy(delta) {
     if (!videoEl.duration) return;
     videoEl.currentTime = Math.max(0, Math.min(videoEl.duration, (videoEl.currentTime || 0) + delta));
     wakeControls();
+    reportPlayerState();
   }
-  function onSeekInput(v) {
-    if (!videoEl.duration) return;
-    videoEl.currentTime = (v / 1000.0) * videoEl.duration;
-  }
+  function onSeekInput(v) { if (videoEl.duration) videoEl.currentTime = (v / 1000.0) * videoEl.duration; }
   function toggleFullscreen() {
-    if (!document.fullscreenElement) {
-      (playerModal.requestFullscreen || videoEl.requestFullscreen || (() => {})).call(playerModal);
-    } else if (document.exitFullscreen) {
-      document.exitFullscreen();
-    }
+    if (!document.fullscreenElement) (playerModal.requestFullscreen || videoEl.requestFullscreen || (() => {})).call(playerModal);
+    else if (document.exitFullscreen) document.exitFullscreen();
+  }
+  function saveProgressNow() {
+    if (!currentItem || !videoEl.duration || isNaN(videoEl.duration)) return;
+    fetch("/api/progress", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ path: currentItem.rel, position: videoEl.currentTime || 0, duration: videoEl.duration || 0 })
+    }).catch(() => {});
   }
   function updateSubButton() {
-    const tracks = videoEl.textTracks;
-    const btn = document.getElementById("btnSub");
+    const tracks = videoEl.textTracks, btn = document.getElementById("btnSub");
     if (!tracks || !tracks.length) { btn.textContent = "Sub: None"; return; }
     for (let i = 0; i < tracks.length; i++) {
-      if (tracks[i].mode === "showing") {
-        btn.textContent = "Sub: " + (tracks[i].label || "On");
-        return;
-      }
+      if (tracks[i].mode === "showing") { btn.textContent = "Sub: " + (tracks[i].label || "On"); return; }
     }
     btn.textContent = "Sub: Off";
   }
   function cycleSubtitles() {
     const tracks = videoEl.textTracks;
-    if (!tracks || !tracks.length) { showToast("No .srt/.vtt subtitles found"); return; }
+    if (!tracks || !tracks.length) { showToast("No .srt/.vtt subtitles"); return; }
     let active = -1;
-    for (let i = 0; i < tracks.length; i++) {
-      if (tracks[i].mode === "showing") active = i;
-      tracks[i].mode = "disabled";
-    }
-    const nxt = active + 1;
-    if (nxt < tracks.length) tracks[nxt].mode = "showing";
+    for (let i = 0; i < tracks.length; i++) { if (tracks[i].mode === "showing") active = i; tracks[i].mode = "disabled"; }
+    if (active + 1 < tracks.length) tracks[active + 1].mode = "showing";
     updateSubButton();
   }
   function cycleSubSize() {
@@ -1392,21 +1645,14 @@ THEATER_HTML = r"""<!DOCTYPE html>
   }
   function copyStreamUrl() {
     if (!currentItem) return;
-    const fullUrl = window.location.origin + "/stream?path=" + encodeURIComponent(currentItem.rel);
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(fullUrl).then(() => showToast("Direct stream URL copied!")).catch(() => showToast(fullUrl));
-    } else {
-      showToast(fullUrl);
-    }
+    const u = window.location.origin + "/stream?path=" + encodeURIComponent(currentItem.rel);
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(u).then(() => showToast("Direct stream URL copied!")).catch(() => showToast(u));
+    else showToast(u);
   }
   function wakeControls() {
     playerModal.classList.remove("idle");
     clearTimeout(idleTimer);
-    if (!videoEl.paused) {
-      idleTimer = setTimeout(() => {
-        if (!videoEl.paused && playerModal.classList.contains("open")) playerModal.classList.add("idle");
-      }, 4200);
-    }
+    if (!videoEl.paused) idleTimer = setTimeout(() => { if (!videoEl.paused && playerModal.classList.contains("open")) playerModal.classList.add("idle"); }, 4000);
   }
 
   videoEl.addEventListener("timeupdate", () => {
@@ -1418,14 +1664,103 @@ THEATER_HTML = r"""<!DOCTYPE html>
         document.getElementById("nextUpBox").classList.add("show");
       }
     }
+    if (sleepEndsAt > 0 && Date.now() >= sleepEndsAt) {
+      sleepEndsAt = 0;
+      pauseVideo();
+      saveProgressNow();
+      document.getElementById("btnSleep").textContent = "Sleep: Off";
+      showToast("Sleep timer finished — paused");
+    }
   });
-  videoEl.addEventListener("play", () => { document.getElementById("btnPlay").textContent = "Pause"; wakeControls(); });
-  videoEl.addEventListener("pause", () => { document.getElementById("btnPlay").textContent = "Play"; playerModal.classList.remove("idle"); saveProgressNow(); });
+  videoEl.addEventListener("play", () => { wakeControls(); reportPlayerState(); });
+  videoEl.addEventListener("pause", () => { playerModal.classList.remove("idle"); saveProgressNow(); reportPlayerState(); });
 
-  // Smart Projector Remote D-pad & Keyboard Navigation
+  // Live Phone/Telegram Remote Sync (lightweight 1.5s poll, zero WebSocket overhead)
+  function reportPlayerState() {
+    const remSleep = sleepEndsAt > 0 ? Math.max(0, Math.ceil((sleepEndsAt - Date.now()) / 60000)) : 0;
+    fetch("/api/remote/state", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        playing: !!currentItem && !videoEl.paused,
+        paused: !!currentItem && videoEl.paused,
+        rel: currentItem ? currentItem.rel : "",
+        title: currentItem ? currentItem.title : "",
+        position: currentItem ? (videoEl.currentTime || 0) : 0,
+        duration: currentItem ? (videoEl.duration || 0) : 0,
+        volume: Math.round((videoEl.volume || 1) * 100),
+        muted: !!videoEl.muted,
+        boost: boostLevels[boostIdx],
+        sleep_minutes: remSleep
+      })
+    }).catch(() => {});
+  }
+  function handleRemoteCommand(cmd) {
+    const act = cmd.action, pl = cmd.payload || {};
+    if (act === "play") { if (currentItem) playVideo(); }
+    else if (act === "pause") { if (currentItem) pauseVideo(); }
+    else if (act === "toggle") { if (currentItem) togglePlay(); }
+    else if (act === "seek") { seekBy(parseInt(pl.delta || 15, 10)); }
+    else if (act === "volume") {
+      videoEl.muted = false;
+      videoEl.volume = Math.max(0, Math.min(1, (videoEl.volume || 1) + parseFloat(pl.delta || 0.1)));
+      showToast("Vol " + Math.round(videoEl.volume * 100) + "%");
+      reportPlayerState();
+    } else if (act === "mute") { videoEl.muted = !videoEl.muted; showToast(videoEl.muted ? "Muted" : "Unmuted"); reportPlayerState(); }
+    else if (act === "sub_cycle") { cycleSubtitles(); }
+    else if (act === "sub_size") { cycleSubSize(); }
+    else if (act === "audio_boost") { cycleAudioBoost(); }
+    else if (act === "sleep") { setSleepMinutes(pl.minutes || 0); }
+    else if (act === "stop") { if (currentItem) closePlayer(); }
+    else if (act === "surprise") { closePlayer(); surpriseMe(); }
+    else if (act === "play_movie" && pl.rel) {
+      const it = (libData.items || []).find(x => x.rel === pl.rel);
+      if (it) { closeDetail(); openPlayer(it, !!pl.from_start); }
+    }
+  }
+  function pollRemote() {
+    fetch("/api/remote/poll?after=" + lastCmdId).then(r => r.json()).then(d => {
+      if (d.seq > lastCmdId) lastCmdId = d.seq;
+      (d.commands || []).forEach(handleRemoteCommand);
+    }).catch(() => {});
+  }
+  setInterval(pollRemote, 1500);
+  setInterval(reportPlayerState, 5000);
+
+  // Full Spatial D-Pad / Projector Remote Navigation (Top Bar <-> Tabs <-> Poster Grid <-> Modals)
+  function getFocusables(container) {
+    return Array.from((container || document).querySelectorAll("button:not([style*='display: none']), a.btn, .card, .tab-chip"))
+      .filter(el => el.offsetParent !== null);
+  }
+  function moveSpatial(els, dir) {
+    if (!els.length) return;
+    const cur = document.activeElement;
+    const idx = els.indexOf(cur);
+    if (idx === -1) { els[0].focus(); els[0].scrollIntoView({behavior: "smooth", block: "nearest"}); return; }
+    const cr = cur.getBoundingClientRect();
+    const cx = cr.left + cr.width / 2, cy = cr.top + cr.height / 2;
+    let best = null, bestScore = 1e12;
+    for (const el of els) {
+      if (el === cur) continue;
+      const r = el.getBoundingClientRect();
+      const ex = r.left + r.width / 2, ey = r.top + r.height / 2;
+      const dx = ex - cx, dy = ey - cy;
+      if (dir === "ArrowRight" && dx <= 8) continue;
+      if (dir === "ArrowLeft" && dx >= -8) continue;
+      if (dir === "ArrowDown" && dy <= 10) continue;
+      if (dir === "ArrowUp" && dy >= -10) continue;
+      const primary = (dir === "ArrowLeft" || dir === "ArrowRight") ? Math.abs(dx) : Math.abs(dy);
+      const cross = (dir === "ArrowLeft" || dir === "ArrowRight") ? Math.abs(dy) : Math.abs(dx);
+      const score = primary + cross * 2.8;
+      if (score < bestScore) { bestScore = score; best = el; }
+    }
+    if (best) {
+      best.focus();
+      best.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+    }
+  }
+
   document.addEventListener("keydown", e => {
-    const inPlayer = playerModal.classList.contains("open");
-    if (inPlayer) {
+    if (playerModal.classList.contains("open")) {
       wakeControls();
       if (e.key === "Escape" || e.key === "Backspace" || e.key === "BrowserBack") { e.preventDefault(); closePlayer(); }
       else if (e.key === " " || e.key === "MediaPlayPause") { e.preventDefault(); togglePlay(); }
@@ -1439,33 +1774,168 @@ THEATER_HTML = r"""<!DOCTYPE html>
       else if (e.key.toLowerCase() === "n") { e.preventDefault(); playNextInFolder(); }
       return;
     }
-    // Library D-pad spatial navigation across movie cards
-    if (document.activeElement && document.activeElement.tagName === "INPUT") return;
-    if (["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp"].includes(e.key)) {
-      const cards = Array.from(document.querySelectorAll(".card"));
-      if (!cards.length) return;
-      const idx = cards.indexOf(document.activeElement);
-      if (idx === -1) { e.preventDefault(); cards[0].focus(); return; }
-      e.preventDefault();
-      if (e.key === "ArrowRight") cards[Math.min(cards.length - 1, idx + 1)].focus();
-      else if (e.key === "ArrowLeft") cards[Math.max(0, idx - 1)].focus();
-      else {
-        const curRect = cards[idx].getBoundingClientRect();
-        const wantDown = e.key === "ArrowDown";
-        let best = null, bestDist = 1e9;
-        cards.forEach(c => {
-          const r = c.getBoundingClientRect();
-          if (wantDown ? r.top > curRect.top + 10 : r.top < curRect.top - 10) {
-            const dist = Math.abs(r.left - curRect.left) * 2 + Math.abs(r.top - curRect.top);
-            if (dist < bestDist) { bestDist = dist; best = c; }
-          }
-        });
-        if (best) best.focus();
+    if (remoteHelpModal.classList.contains("open")) {
+      if (e.key === "Escape" || e.key === "Backspace") { e.preventDefault(); closeRemoteHelp(); }
+      return;
+    }
+    if (detailModal.classList.contains("open")) {
+      if (e.key === "Escape" || e.key === "Backspace") { e.preventDefault(); closeDetail(); return; }
+      if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
+        e.preventDefault();
+        moveSpatial(getFocusables(detailModal), e.key);
       }
+      return;
+    }
+    if (document.activeElement && document.activeElement.tagName === "INPUT") {
+      if (e.key === "Escape") document.activeElement.blur();
+      return;
+    }
+    if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
+      e.preventDefault();
+      moveSpatial(getFocusables(document), e.key);
     }
   });
 
   loadLibrary(false);
+</script>
+</body>
+</html>
+"""
+
+
+PHONE_REMOTE_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#05070B">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Projector Cinema Remote v__VERSION__</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  body { background: #05070B; color: #F8FAFC; padding: 14px 14px 70px; max-width: 520px; margin: 0 auto; }
+  .hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+  h1 { font-size: 1.2rem; color: #F87171; }
+  .pill { font-size: 0.74rem; padding: 3px 10px; border-radius: 999px; background: #0C1F38; border: 1px solid #1D4ED8; color: #7DD3FC; font-weight: 700; }
+  .card { background: #101827; border: 1px solid #1F2D45; border-radius: 14px; padding: 13px; margin-bottom: 12px; }
+  .card h2 { font-size: 0.76rem; color: #94A3B8; text-transform: uppercase; letter-spacing: 0.7px; margin-bottom: 10px; display: flex; justify-content: space-between; }
+  .now-title { font-size: 1.05rem; font-weight: 800; color: #F8FAFC; margin-bottom: 4px; }
+  .now-meta { font-size: 0.82rem; color: #7DD3FC; }
+  .row { display: flex; gap: 8px; margin-top: 8px; }
+  button, input { border-radius: 10px; border: none; font-size: 0.92rem; font-weight: 700; }
+  button { flex: 1; padding: 11px 8px; background: #1B2840; color: #F8FAFC; border: 1px solid #2A3F63; cursor: pointer; }
+  button:active { transform: scale(0.96); }
+  .b-play { background: #059669; border-color: #34D399; }
+  .b-pause { background: #D97706; border-color: #FBBF24; }
+  .b-red { background: #DC2626; border-color: #F87171; }
+  .b-cyan { background: #0284C7; border-color: #38BDF8; }
+  input { width: 100%; padding: 9px 12px; background: #070C16; color: #FFF; border: 1px solid #334155; font-weight: 500; margin-bottom: 8px; }
+  .movie-list { max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 7px; }
+  .m-item { display: flex; align-items: center; gap: 10px; background: #090F1C; border: 1px solid #1E2E4A; border-radius: 10px; padding: 7px; }
+  .m-item img { width: 42px; height: 62px; border-radius: 6px; object-fit: cover; flex-shrink: 0; }
+  .m-info { flex: 1; min-width: 0; }
+  .m-t { font-size: 0.9rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .m-s { font-size: 0.74rem; color: #94A3B8; margin-top: 2px; }
+  .m-go { flex: 0 0 auto; padding: 8px 12px; font-size: 0.82rem; }
+  #toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #0F172A; color: #38BDF8; border: 1px solid #38BDF8; padding: 8px 16px; border-radius: 999px; font-size: 0.84rem; font-weight: 700; opacity: 0; transition: opacity 0.2s; pointer-events: none; }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+  <div class="hdr">
+    <h1>Projector Remote</h1>
+    <span class="pill" id="connPill">Connecting...</span>
+  </div>
+
+  <div class="card">
+    <h2>Now Playing on Projector <span id="stTime" style="color:#FBBF24;"></span></h2>
+    <div class="now-title" id="stTitle">Idle — pick a movie below</div>
+    <div class="now-meta" id="stMeta">Open http://&lt;server&gt;:8096 on your projector</div>
+    <div class="row">
+      <button class="b-play" onclick="sendCmd('play')">&#9654; Play</button>
+      <button class="b-pause" onclick="sendCmd('pause')">&#10074;&#10074; Pause</button>
+      <button class="b-red" onclick="sendCmd('stop')">Stop</button>
+    </div>
+    <div class="row">
+      <button onclick="sendCmd('seek',{delta:-30})">-30s</button>
+      <button onclick="sendCmd('seek',{delta:-15})">-15s</button>
+      <button onclick="sendCmd('seek',{delta:15})">+15s</button>
+      <button onclick="sendCmd('seek',{delta:60})">+1m</button>
+    </div>
+    <div class="row">
+      <button onclick="sendCmd('volume',{delta:-0.1})">Vol -</button>
+      <button onclick="sendCmd('mute')">Mute</button>
+      <button onclick="sendCmd('volume',{delta:0.1})">Vol +</button>
+      <button class="b-cyan" onclick="sendCmd('audio_boost')">Boost</button>
+    </div>
+    <div class="row">
+      <button onclick="sendCmd('sub_cycle')">Subtitles</button>
+      <button onclick="sendCmd('sub_size')">Sub Size</button>
+      <button onclick="sendCmd('sleep',{minutes:30})">Sleep 30m</button>
+      <button onclick="sendCmd('sleep',{minutes:60})">Sleep 60m</button>
+    </div>
+    <div class="row">
+      <button class="b-cyan" id="btnCm" onclick="toggleCinemaMode()">Cinema Mode</button>
+      <button onclick="sendCmd('surprise')">Surprise Me</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Launch Movie on Projector</h2>
+    <input type="text" id="qBox" placeholder="Search movies..." oninput="renderMovies()" />
+    <div class="movie-list" id="mList"></div>
+  </div>
+
+  <div id="toast"></div>
+
+<script>
+  let movies = [];
+  let cmOn = false;
+  let toastT = null;
+  function esc(s) { return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+  function fmt(sec) { sec = Math.max(0, Math.floor(sec || 0)); const m = Math.floor(sec/60), s = sec%60; return String(m).padStart(2,"0") + ":" + String(s).padStart(2,"0"); }
+  function toast(msg) { const e = document.getElementById("toast"); e.textContent = msg; e.classList.add("show"); clearTimeout(toastT); toastT = setTimeout(() => e.classList.remove("show"), 2000); }
+
+  function sendCmd(action, payload) {
+    fetch("/api/remote/cmd", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ action: action, payload: payload || {} })
+    }).then(r => r.json()).then(res => toast(res.status || ("Sent: " + action))).catch(() => toast("Connection error"));
+  }
+  function toggleCinemaMode() {
+    fetch("/api/cinema_mode", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ enabled: !cmOn })
+    }).then(r => r.json()).then(res => { cmOn = !!res.cinema_mode; toast(res.status || "Updated"); refreshState(); }).catch(() => {});
+  }
+  function renderMovies() {
+    const q = (document.getElementById("qBox").value || "").trim().toLowerCase();
+    const list = movies.filter(m => !m.is_clip && (!q || m.title.toLowerCase().includes(q)));
+    document.getElementById("mList").innerHTML = list.map(m =>
+      '<div class="m-item"><img src="/thumb?path=' + encodeURIComponent(m.rel) + '&p=20" />' +
+      '<div class="m-info"><div class="m-t">' + esc(m.title) + '</div><div class="m-s">' + esc(m.cast || m.size_str) + '</div></div>' +
+      '<button class="b-play m-go" onclick="sendCmd(\'play_movie\',{rel:' + JSON.stringify(m.rel) + '})">&#9654;</button></div>'
+    ).join("") || '<div class="m-s">No movies found.</div>';
+  }
+  function refreshState() {
+    fetch("/api/remote/state").then(r => r.json()).then(st => {
+      cmOn = !!st.cinema_mode;
+      document.getElementById("btnCm").textContent = cmOn ? "Cinema Mode: ON" : "Cinema Mode: OFF";
+      document.getElementById("connPill").textContent = st.connected ? "Projector Live" : "Projector Standby";
+      if (st.title) {
+        document.getElementById("stTitle").textContent = st.title + (st.paused ? " [PAUSED]" : " [PLAYING]");
+        document.getElementById("stTime").textContent = fmt(st.position) + " / " + fmt(st.duration);
+        document.getElementById("stMeta").textContent = "Vol " + st.volume + "% | Boost " + Math.round((st.boost || 1)*100) + "%" + (st.sleep_minutes ? (" | Sleep " + st.sleep_minutes + "m") : "");
+      } else {
+        document.getElementById("stTitle").textContent = "Idle — tap a movie below to launch";
+        document.getElementById("stTime").textContent = "";
+        document.getElementById("stMeta").textContent = st.connected ? "Projector screen is ready" : "Open :8096 on your projector browser";
+      }
+    }).catch(() => {});
+  }
+  fetch("/api/library").then(r => r.json()).then(d => { movies = d.items || []; renderMovies(); });
+  refreshState();
+  setInterval(refreshState, 3000);
 </script>
 </body>
 </html>
@@ -1509,6 +1979,18 @@ def make_cinema_handler(engine):
                 body = THEATER_HTML.replace("__VERSION__", CINEMA_VERSION).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(body)
+                return
+
+            if parsed.path in ("/remote", "/remote/"):
+                body = PHONE_REMOTE_HTML.replace("__VERSION__", CINEMA_VERSION).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 if not head_only:
@@ -1532,6 +2014,23 @@ def make_cinema_handler(engine):
 
             if parsed.path == "/api/progress":
                 self._send_json({"progress": engine.get_progress_map()})
+                return
+
+            if parsed.path == "/api/favorites":
+                self._send_json({"favorites": sorted(engine.get_favorites())})
+                return
+
+            if parsed.path == "/api/remote/poll":
+                try:
+                    after_id = int(params.get("after", ["0"])[0])
+                except ValueError:
+                    after_id = 0
+                cmds, seq = engine.poll_remote_cmds(after_id)
+                self._send_json({"commands": cmds, "seq": seq})
+                return
+
+            if parsed.path == "/api/remote/state":
+                self._send_json(engine.get_player_state())
                 return
 
             if parsed.path == "/playlist.m3u":
@@ -1570,7 +2069,7 @@ def make_cinema_handler(engine):
                     data = Path(thumb_p).read_bytes()
                     self.send_response(200)
                     self.send_header("Content-Type", ctype or "image/jpeg")
-                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.send_header("Cache-Control", "public, max-age=3600")
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     if not head_only:
@@ -1682,6 +2181,11 @@ def make_cinema_handler(engine):
                 self._send_json({"ok": ok})
                 return
 
+            if parsed.path == "/api/favorites":
+                is_fav = engine.toggle_favorite(data.get("path", ""), data.get("favorite"))
+                self._send_json({"ok": True, "favorite": is_fav})
+                return
+
             if parsed.path == "/api/cinema_mode":
                 want = bool(data.get("enabled", not engine.cinema_mode_active))
                 _, msg = engine.toggle_cinema_mode(want, data.get("title", ""))
@@ -1693,6 +2197,34 @@ def make_cinema_handler(engine):
                 with SCAN_LOCK:
                     engine._scan_cache = None
                 self._send_json({"ok": True, "cleared": cleared, "status": f"Poster cache refreshed ({cleared} retries queued)"})
+                return
+
+            if parsed.path == "/api/remote/cmd":
+                action = str(data.get("action", "")).strip().lower()
+                if not action:
+                    self._send_json({"error": "Missing action"}, status=400)
+                    return
+                cmd = engine.enqueue_remote_cmd(action, data.get("payload") or {})
+                labels = {
+                    "play": "Projector: Play sent",
+                    "pause": "Projector: Pause sent",
+                    "toggle": "Projector: Play/Pause toggled",
+                    "stop": "Projector: Playback stopped",
+                    "seek": f"Projector: Seek {(data.get('payload') or {}).get('delta', 15)}s",
+                    "mute": "Projector: Mute toggled",
+                    "audio_boost": "Projector: Audio boost cycled",
+                    "sub_cycle": "Projector: Subtitles toggled",
+                    "sub_size": "Projector: Subtitle size changed",
+                    "sleep": f"Projector: Sleep timer {(data.get('payload') or {}).get('minutes', 0)}m",
+                    "play_movie": "Projector: Launching movie...",
+                    "surprise": "Projector: Picking surprise movie!",
+                }
+                self._send_json({"ok": True, "id": cmd["id"], "status": labels.get(action, f"Sent: {action}")})
+                return
+
+            if parsed.path == "/api/remote/state":
+                engine.update_player_state(data)
+                self._send_json({"ok": True})
                 return
 
             self._send_json({"error": "Unknown endpoint"}, status=404)
@@ -1726,7 +2258,7 @@ def main():
         try:
             lib = engine.scan_library(force=True)
             for it in lib.get("items") or []:
-                if engine.poster_fetch_enabled:
+                if engine.poster_fetch_enabled and not it.get("is_clip"):
                     engine.fetch_online_poster(it.get("title", ""))
         except Exception:
             pass

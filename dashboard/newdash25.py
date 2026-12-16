@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-newdash25.py (v1.9) - Redesigned, Modular, Low-overhead Fullscreen Dashboard
+newdash25.py (v2.0) - Redesigned, Modular, Low-overhead Fullscreen Dashboard
 Engineered for Lenovo S10e (Debian i686, 1024x576 resolution, ~1GB RAM).
 Strictly BMP-compliant (U+0000 to U+FFFF) for Debian 32-bit Tcl/Tk.
 """
 
-DASHBOARD_VERSION = "1.9"
+DASHBOARD_VERSION = "2.0"
 
 import os
 import sys
@@ -2743,9 +2743,12 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
       </div>
       <div class="btn-row" style="margin-top:8px;">
         <button class="btn-muted" onclick="stepPage(-1)">&lt; Prev</button>
-        <button class="btn-amber" onclick="skipPhoto()">Next Photo</button>
-        <button id="btnPause" onclick="togglePause()">Pause</button>
+        <button id="btnPlay" class="btn-green" onclick="setRotationPaused(false)">&#9654; Play</button>
+        <button id="btnPause" class="btn-amber" onclick="setRotationPaused(true)">&#10074;&#10074; Pause</button>
         <button class="btn-muted" onclick="stepPage(1)">Next &gt;</button>
+      </div>
+      <div class="btn-row" style="margin-top:6px;">
+        <button class="btn-amber" onclick="skipPhoto()">Next Photo</button>
       </div>
     </div>
 
@@ -2810,7 +2813,8 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
     <div class="card">
       <h2>Server Apps</h2>
       <div class="links-grid">
-        <a class="link-btn" id="lnkCin" style="grid-column: span 2; border-color:#E50914; color:#FCA5A5; background:#230B10;" target="_blank">Projector Cinema Theater (:8096)</a>
+        <a class="link-btn" id="lnkCin" style="border-color:#E50914; color:#FCA5A5; background:#230B10;" target="_blank">Projector Cinema (:8096)</a>
+        <a class="link-btn" id="lnkCinRem" style="border-color:#38BDF8; color:#7DD3FC; background:#0C1F38;" target="_blank">Projector Remote (:8096)</a>
         <a class="link-btn" id="lnkFb" target="_blank">FileBrowser (:8080)</a>
         <a class="link-btn" id="lnkCp" target="_blank">Copyparty (:3923)</a>
         <a class="link-btn" id="lnkAg" target="_blank">AdGuard Home (:8081)</a>
@@ -2871,6 +2875,7 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
   const token = {js_token};
   const host = window.location.hostname || "192.168.1.100";
   document.getElementById("lnkCin").href = "http://" + host + ":8096/";
+  document.getElementById("lnkCinRem").href = "http://" + host + ":8096/remote";
   document.getElementById("lnkFb").href = "http://" + host + ":8080/";
   document.getElementById("lnkCp").href = "http://" + host + ":3923/";
   document.getElementById("lnkAg").href = "http://" + host + ":8081/";
@@ -2921,6 +2926,7 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
   function stepPage(d) {{ postApi("page/step", {{delta: d}}); }}
   function skipPhoto() {{ postApi("photo/skip", {{}}); }}
   function togglePause() {{ postApi("rotate/toggle", {{}}); }}
+  function setRotationPaused(want) {{ postApi("rotate/set", {{paused: !!want}}); }}
   function toggleMap() {{ postApi("flights/toggle", {{}}); }}
   function toggleSky() {{ postApi("sky/toggle", {{}}); }}
   function toggleTimeFmt() {{ postApi("time_format", {{}}); }}
@@ -3051,8 +3057,9 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
           const btn = document.getElementById("pg" + i);
           if (btn) btn.classList.toggle("active", i === d.active_page);
         }}
-        document.getElementById("rotState").textContent = d.rotation_paused ? "PAUSED" : "AUTO";
-        document.getElementById("btnPause").textContent = d.rotation_paused ? "Resume" : "Pause";
+        document.getElementById("rotState").textContent = d.rotation_paused ? "PAUSED" : "PLAYING";
+        document.getElementById("btnPlay").style.opacity = d.rotation_paused ? "1" : "0.65";
+        document.getElementById("btnPause").style.opacity = d.rotation_paused ? "0.65" : "1";
         document.getElementById("btnSleep").textContent = d.night_sleep ? "Wake Screen" : "Night Clock";
         const briPct = Math.round((d.brightness || 1.0) * 100);
         document.getElementById("briSlider").value = briPct;
@@ -3215,7 +3222,11 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
                 resp = {"status": "Photo skipped"}
             elif endpoint == "rotate/toggle":
                 STATE.rotation_paused = not STATE.rotation_paused
-                resp = {"status": "Rotation paused" if STATE.rotation_paused else "Rotation resumed"}
+                resp = {"status": "Rotation paused" if STATE.rotation_paused else "Rotation playing"}
+            elif endpoint == "rotate/set":
+                want_paused = bool(data.get("paused", False))
+                STATE.rotation_paused = want_paused
+                resp = {"status": "Rotation paused" if want_paused else "Rotation playing"}
             elif endpoint == "flights/toggle":
                 STATE.flight_map_toggle_req = True
                 resp = {"status": "Toggled flight map"}
