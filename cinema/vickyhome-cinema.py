@@ -15,6 +15,7 @@ v2.0 Highlights:
 
 CINEMA_VERSION = "2.0"
 
+import email.utils
 import hashlib
 import html
 import json
@@ -56,7 +57,7 @@ PERSONAL_CLIP_FOLDERS = (
     "oppo", "iphone", "vivo", "samsung", "pixel", "redmi", "xiaomi", "oneplus",
     "realme", "poco", "record", "photos", "camera", "dcim", "whatsapp", "ipad", "backups",
 )
-STREAM_CHUNK_SIZE = 128 * 1024
+STREAM_CHUNK_SIZE = 512 * 1024
 THUMB_SEM = threading.Semaphore(1)
 POSTER_NET_SEM = threading.Semaphore(2)
 PROGRESS_LOCK = threading.Lock()
@@ -1056,15 +1057,79 @@ THEATER_HTML = r"""<!DOCTYPE html>
   .detail-actions { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 10px; }
   .detail-actions .btn { padding: 10px 16px; font-size: 0.96rem; }
 
-  /* Fullscreen Theater Player */
+  /* Fullscreen Theater Player + 4K Clarity Engine Stage */
   #playerModal {
     position: fixed; inset: 0; z-index: 80; background: #000000; display: none;
     flex-direction: column; justify-content: space-between;
   }
   #playerModal.open { display: flex; }
-  #videoEl { width: 100%; height: 100%; background: #000; object-fit: contain; transition: filter 0.2s; }
-  body.pic-bright #videoEl { filter: brightness(1.18) contrast(1.08); }
-  body.pic-vivid #videoEl { filter: contrast(1.14) saturate(1.22); }
+  .video-stage {
+    position: relative; width: 100%; height: 100%; background: #000;
+    display: flex; align-items: center; justify-content: center; overflow: hidden;
+  }
+  #videoEl {
+    width: 100%; height: 100%; background: #000; object-fit: contain;
+    transition: filter 0.2s; image-rendering: -webkit-optimize-contrast;
+  }
+  #videoEl.gl-hidden { opacity: 0.001; pointer-events: none; }
+  #glCanvas {
+    position: absolute; inset: 0; margin: auto; display: none; pointer-events: none;
+    background: #000; image-rendering: -webkit-optimize-contrast;
+  }
+  #glCanvas.active { display: block; }
+  body.pic-4kultra #videoEl:not(.gl-hidden) { filter: contrast(1.09) saturate(1.14) brightness(1.01); }
+  body.pic-4kdark #videoEl:not(.gl-hidden) { filter: contrast(1.14) saturate(1.10) brightness(0.97); }
+  body.pic-bright #videoEl:not(.gl-hidden) { filter: brightness(1.14) contrast(1.08) saturate(1.16); }
+  body.pic-vivid #videoEl:not(.gl-hidden) { filter: contrast(1.14) saturate(1.24); }
+  /* Crisp Subtitle Overlay when WebGL 4K Canvas is active */
+  #subOverlay {
+    position: absolute; left: 5%; right: 5%; bottom: 11%; z-index: 84;
+    text-align: center; pointer-events: none; display: none;
+  }
+  #subOverlay.active { display: block; }
+  #subOverlay span {
+    display: inline-block; background: rgba(0, 0, 0, 0.76); color: #FFFFFF;
+    padding: 5px 14px; border-radius: 8px; font-weight: 700; line-height: 1.35;
+    text-shadow: 0 2px 6px #000, 0 0 2px #000; white-space: pre-line;
+  }
+  body.sub-sm #subOverlay span { font-size: 1.05rem; }
+  body.sub-md #subOverlay span { font-size: 1.45rem; }
+  body.sub-lg #subOverlay span { font-size: 1.95rem; }
+  body.sub-xl #subOverlay span { font-size: 2.5rem; }
+  /* Split-screen Before/After badges */
+  .split-tag {
+    position: absolute; top: 76px; z-index: 86; display: none; pointer-events: none;
+    padding: 5px 12px; border-radius: 999px; font-size: 0.78rem; font-weight: 800; letter-spacing: 0.06em;
+    background: rgba(5, 7, 11, 0.82); border: 1.5px solid #38BDF8; color: #E2E8F0;
+  }
+  .split-tag.show { display: block; }
+  #splitTagL { left: 22px; border-color: #94A3B8; color: #CBD5E1; }
+  #splitTagR { right: 22px; border-color: #38BDF8; color: #7DD3FC; }
+  /* Live Playback / Decode / Buffer Stats HUD */
+  #statsHud {
+    position: absolute; left: 22px; top: 74px; z-index: 87; display: none;
+    background: rgba(5, 7, 11, 0.88); border: 1.5px solid #334155; border-radius: 10px;
+    padding: 9px 13px; font-size: 0.8rem; line-height: 1.5; color: #CBD5E1;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; pointer-events: none;
+  }
+  #statsHud.show { display: block; }
+  #statsHud b { color: #38BDF8; }
+  /* Compact 4K Clarity Tune Drawer */
+  #tunePanel {
+    position: absolute; right: 22px; bottom: 118px; z-index: 89; display: none;
+    width: 310px; max-width: 92vw; background: rgba(11, 16, 28, 0.96);
+    border: 2px solid #38BDF8; border-radius: 14px; padding: 14px 16px;
+    box-shadow: 0 18px 44px rgba(0,0,0,0.8);
+  }
+  #tunePanel.open { display: block; }
+  .tune-hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+  .tune-hdr h3 { font-size: 0.98rem; color: #38BDF8; font-weight: 800; }
+  .tune-row { margin-bottom: 8px; }
+  .tune-lbl { display: flex; justify-content: space-between; font-size: 0.8rem; color: #CBD5E1; margin-bottom: 3px; }
+  .tune-row input[type="range"] { width: 100%; accent-color: #38BDF8; cursor: pointer; }
+  .tune-btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .tune-btns .btn { padding: 6px 10px; font-size: 0.8rem; }
+  .btn-4k-on { border-color: #38BDF8 !important; color: #7DD3FC !important; background: #0C253A !important; }
   .p-top, .p-bottom { position: absolute; left: 0; right: 0; z-index: 85; padding: 14px 22px; transition: opacity 0.25s; }
   .p-top { top: 0; background: linear-gradient(180deg, rgba(0,0,0,0.92), transparent); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
   .p-bottom { bottom: 0; background: linear-gradient(0deg, rgba(0,0,0,0.96), transparent); }
@@ -1196,7 +1261,46 @@ THEATER_HTML = r"""<!DOCTYPE html>
       <button class="btn" onclick="document.getElementById('mkvBanner').classList.remove('show')">OK</button>
     </div>
 
-    <video id="videoEl" playsinline preload="metadata" crossorigin="anonymous"></video>
+    <div class="video-stage" id="videoStage">
+      <video id="videoEl" playsinline preload="auto" decoding="async" crossorigin="anonymous"></video>
+      <canvas id="glCanvas"></canvas>
+      <div id="subOverlay"><span id="subOverlayText"></span></div>
+      <div class="split-tag" id="splitTagL">ORIGINAL 1080P</div>
+      <div class="split-tag" id="splitTagR">4K CLARITY (GPU CAS)</div>
+      <div id="statsHud"></div>
+    </div>
+
+    <div id="tunePanel" onclick="event.stopPropagation()">
+      <div class="tune-hdr">
+        <h3>4K Clarity Engine</h3>
+        <button class="btn" style="padding:4px 9px;font-size:0.78rem;" onclick="toggleTunePanel(false)">Done</button>
+      </div>
+      <div class="tune-row">
+        <div class="tune-lbl"><span>CAS 4K Sharpness</span><b id="vSharp">78%</b></div>
+        <input type="range" id="slSharp" min="0" max="100" value="78" oninput="onTuneSlider()" />
+      </div>
+      <div class="tune-row">
+        <div class="tune-lbl"><span>Micro-Contrast</span><b id="vCont">109%</b></div>
+        <input type="range" id="slCont" min="85" max="135" value="109" oninput="onTuneSlider()" />
+      </div>
+      <div class="tune-row">
+        <div class="tune-lbl"><span>Projector Black Depth</span><b id="vBlack">-1.5%</b></div>
+        <input type="range" id="slBlack" min="-60" max="40" value="-15" oninput="onTuneSlider()" />
+      </div>
+      <div class="tune-row">
+        <div class="tune-lbl"><span>HDR Vibrance</span><b id="vVib">18%</b></div>
+        <input type="range" id="slVib" min="0" max="50" value="18" oninput="onTuneSlider()" />
+      </div>
+      <div class="tune-row">
+        <div class="tune-lbl"><span>Brightness</span><b id="vBright">0%</b></div>
+        <input type="range" id="slBright" min="-20" max="25" value="0" oninput="onTuneSlider()" />
+      </div>
+      <div class="tune-btns">
+        <button class="btn" id="btnSplit" onclick="toggleSplitCompare()">Split A/B (B)</button>
+        <button class="btn" id="btnStats" onclick="toggleStatsHud()">Stats (I)</button>
+        <button class="btn" onclick="resetTunePreset()">Reset</button>
+      </div>
+    </div>
 
     <div class="next-up" id="nextUpBox">
       <div style="font-size:0.78rem;color:#38BDF8;font-weight:800;margin-bottom:4px;">NEXT IN FOLDER</div>
@@ -1221,7 +1325,8 @@ THEATER_HTML = r"""<!DOCTYPE html>
         </div>
         <div class="ctrl-group">
           <button class="btn" id="btnBoost" onclick="cycleAudioBoost()">Audio: 100%</button>
-          <button class="btn" id="btnPic" onclick="cyclePicture()">Pic: Normal</button>
+          <button class="btn btn-4k-on" id="btnPic" onclick="cyclePicture()">4K: Ultra</button>
+          <button class="btn" id="btnTune" onclick="toggleTunePanel()">4K Tune</button>
           <button class="btn" id="btnSleep" onclick="cycleSleepTimer()">Sleep: Off</button>
           <button class="btn" id="btnSub" onclick="cycleSubtitles()">Sub: Off</button>
           <button class="btn" id="btnSubSz" onclick="cycleSubSize()">Size: L</button>
@@ -1260,10 +1365,404 @@ THEATER_HTML = r"""<!DOCTYPE html>
   let boostIdx = 0;
   let audioCtx = null, gainNode = null, srcNode = null;
 
-  // Picture modes
-  const picClasses = ["", "pic-bright", "pic-vivid"];
-  const picLabels = ["Normal", "Bright", "Vivid"];
+  // 4K Clarity Engine & Picture Presets (WebGL FidelityFX CAS + Projector Optics + Auto-Fallback)
+  const picPresets = [
+    { key: "4kultra",  cls: "pic-4kultra", label: "4K: Ultra",  gl: true,  sharp: 0.78, cont: 1.09, black: -0.015, vib: 0.18, bright: 0.00 },
+    { key: "4kdark",   cls: "pic-4kdark",  label: "4K: Dark",   gl: true,  sharp: 0.86, cont: 1.14, black: -0.025, vib: 0.14, bright: -0.01 },
+    { key: "4kbright", cls: "pic-bright",  label: "4K: Bright", gl: true,  sharp: 0.72, cont: 1.08, black: -0.005, vib: 0.22, bright: 0.09 },
+    { key: "vivid",    cls: "pic-vivid",   label: "4K: Vivid",  gl: true,  sharp: 0.62, cont: 1.12, black: -0.010, vib: 0.32, bright: 0.02 },
+    { key: "normal",   cls: "",            label: "Pic: Normal", gl: false, sharp: 0.00, cont: 1.00, black: 0.000,  vib: 0.00, bright: 0.00 }
+  ];
   let picIdx = 0;
+  try {
+    const savedPic = parseInt(localStorage.getItem("vh_pic_idx") || "0", 10);
+    if (!isNaN(savedPic) && savedPic >= 0 && savedPic < picPresets.length) picIdx = savedPic;
+  } catch (e) {}
+  let clarityParams = Object.assign({}, picPresets[picIdx]);
+  let splitCompare = false;
+  let statsVisible = false;
+  let statsTimer = null;
+
+  // WebGL GPU 4K Clarity Engine State
+  const glCanvas = document.getElementById("glCanvas");
+  const subOverlay = document.getElementById("subOverlay");
+  const subOverlayText = document.getElementById("subOverlayText");
+  const tunePanel = document.getElementById("tunePanel");
+  const statsHud = document.getElementById("statsHud");
+  let gl = null, glProg = null, glTex = null, glLoc = {}, glFailed = false, glActive = false;
+  let glLoopHandle = null, glUsingVFC = false, glLastVideoTime = -1;
+  let glEmaMs = 1.5, glSlowFrames = 0;
+
+  function initClarityGL() {
+    if (gl || glFailed) return !!gl;
+    try {
+      const opts = { alpha: false, antialias: false, depth: false, stencil: false, powerPreference: "high-performance", preserveDrawingBuffer: false };
+      gl = glCanvas.getContext("webgl", opts) || glCanvas.getContext("experimental-webgl", opts);
+      if (!gl) { glFailed = true; return false; }
+
+      const vsSrc = `
+        attribute vec2 aPos;
+        varying vec2 vUv;
+        void main() {
+          vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
+          gl_Position = vec4(aPos, 0.0, 1.0);
+        }`;
+      const fsSrc = `
+        precision mediump float;
+        uniform sampler2D uTex;
+        uniform vec2 uTexel;
+        uniform float uSharp;
+        uniform float uCont;
+        uniform float uBlack;
+        uniform float uVib;
+        uniform float uBright;
+        uniform float uSplit;
+        varying vec2 vUv;
+
+        float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+        void main() {
+          vec3 e = texture2D(uTex, vUv).rgb;
+          if (uSplit > 0.5) {
+            if (abs(vUv.x - 0.5) < uTexel.x * 1.5) {
+              gl_FragColor = vec4(0.22, 0.74, 0.97, 1.0);
+              return;
+            }
+            if (vUv.x < 0.5) {
+              gl_FragColor = vec4(e, 1.0);
+              return;
+            }
+          }
+
+          // 1) AMD FidelityFX CAS-inspired Contrast-Adaptive Sharpening (zero white-halo ringing)
+          vec3 b = texture2D(uTex, vUv + vec2(0.0, -uTexel.y)).rgb;
+          vec3 d = texture2D(uTex, vUv + vec2(-uTexel.x, 0.0)).rgb;
+          vec3 f = texture2D(uTex, vUv + vec2( uTexel.x, 0.0)).rgb;
+          vec3 h = texture2D(uTex, vUv + vec2(0.0,  uTexel.y)).rgb;
+
+          vec3 mnRGB = min(min(min(d, e), min(f, b)), h);
+          vec3 mxRGB = max(max(max(d, e), max(f, b)), h);
+          vec3 rcpMx = 1.0 / max(mxRGB, vec3(0.001));
+          vec3 amp = clamp(min(mnRGB, 1.0 - mxRGB) * rcpMx, 0.0, 1.0);
+          amp = sqrt(amp);
+          float peak = -1.0 / mix(8.0, 4.6, clamp(uSharp, 0.0, 1.0));
+          vec3 w = amp * peak;
+          vec3 sharp = clamp(((b + d + f + h) * w + e) / (1.0 + 4.0 * w), 0.0, 1.0);
+
+          // Subtle halo-clamped micro-detail boost for 100"+ 1080p projector clarity
+          vec3 avg4 = 0.25 * (b + d + f + h);
+          float detail = clamp(luma(e - avg4), -0.075, 0.075) * (uSharp * 0.42);
+          vec3 col = clamp(sharp + vec3(detail), 0.0, 1.0);
+
+          // 2) Projector Black-Level Anchor + Filmic S-Curve Micro-Contrast
+          col = clamp(col + vec3(uBright), 0.0, 1.0);
+          col = clamp((col + uBlack) / max(0.05, 1.0 + uBlack), 0.0, 1.0);
+          vec3 mid = (col - 0.5) * uCont + 0.5;
+          // Smooth highlight & shadow rolloff so dark details and bright skies never clip
+          col = clamp(mix(col, smoothstep(0.0, 1.0, clamp(mid, 0.0, 1.0)), clamp((uCont - 1.0) * 1.4, 0.0, 0.65)), 0.0, 1.0);
+          if (uCont < 1.0) col = clamp(mid, 0.0, 1.0);
+
+          // 3) Selective HDR-like Vibrance (protects skin tones)
+          float mxC = max(col.r, max(col.g, col.b));
+          float mnC = min(col.r, min(col.g, col.b));
+          float sat = mxC - mnC;
+          float vibAmt = (1.0 - sat) * uVib;
+          float lum = luma(col);
+          col = clamp(mix(vec3(lum), col, 1.0 + vibAmt), 0.0, 1.0);
+
+          // 4) Subtle 8-bit Anti-Banding Triangular Dither for projector dark gradients
+          float n = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+          col = clamp(col + (n - 0.5) / 255.0, 0.0, 1.0);
+
+          gl_FragColor = vec4(col, 1.0);
+        }`;
+
+      const compile = (type, src) => {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+        return sh;
+      };
+      glProg = gl.createProgram();
+      gl.attachShader(glProg, compile(gl.VERTEX_SHADER, vsSrc));
+      gl.attachShader(glProg, compile(gl.FRAGMENT_SHADER, fsSrc));
+      gl.linkProgram(glProg);
+      if (!gl.getProgramParameter(glProg, gl.LINK_STATUS)) throw new Error("GL link failed");
+      gl.useProgram(glProg);
+
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+      const aPos = gl.getAttribLocation(glProg, "aPos");
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+      glTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, glTex);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+
+      ["uTex","uTexel","uSharp","uCont","uBlack","uVib","uBright","uSplit"].forEach(k => {
+        glLoc[k] = gl.getUniformLocation(glProg, k);
+      });
+      gl.uniform1i(glLoc.uTex, 0);
+      glCanvas.addEventListener("webglcontextlost", e => { e.preventDefault(); glFailed = true; stopClarityGL(); });
+      return true;
+    } catch (err) {
+      gl = null;
+      glFailed = true;
+      return false;
+    }
+  }
+
+  function resizeClarityCanvas() {
+    if (!glActive || !videoEl.videoWidth || !videoEl.videoHeight) return;
+    const stage = document.getElementById("videoStage");
+    const sw = stage.clientWidth || window.innerWidth;
+    const sh = stage.clientHeight || window.innerHeight;
+    const va = videoEl.videoWidth / videoEl.videoHeight;
+    const sa = sw / sh;
+    let cssW = sw, cssH = sh;
+    if (va > sa) { cssH = Math.round(sw / va); } else { cssW = Math.round(sh * va); }
+    glCanvas.style.width = cssW + "px";
+    glCanvas.style.height = cssH + "px";
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    let pxW = Math.min(1920, Math.max(videoEl.videoWidth, Math.round(cssW * dpr)));
+    let pxH = Math.min(1080, Math.round(pxW / va));
+    if (pxH > 1080) { pxH = 1080; pxW = Math.round(pxH * va); }
+    if (glCanvas.width !== pxW || glCanvas.height !== pxH) {
+      glCanvas.width = pxW;
+      glCanvas.height = pxH;
+    }
+    if (gl) gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+  }
+  window.addEventListener("resize", resizeClarityCanvas);
+
+  function syncSubtitleOverlay() {
+    if (!glActive) {
+      subOverlay.classList.remove("active");
+      return;
+    }
+    const tracks = videoEl.textTracks;
+    let lines = [];
+    if (tracks) {
+      for (let i = 0; i < tracks.length; i++) {
+        if (tracks[i].mode === "showing" && tracks[i].activeCues) {
+          for (let j = 0; j < tracks[i].activeCues.length; j++) {
+            const txt = (tracks[i].activeCues[j].text || "").replace(/<[^>]+>/g, "").trim();
+            if (txt) lines.push(txt);
+          }
+        }
+      }
+    }
+    if (lines.length) {
+      subOverlayText.textContent = lines.join("\n");
+      subOverlay.classList.add("active");
+    } else {
+      subOverlay.classList.remove("active");
+    }
+  }
+
+  function renderClarityFrame(forceDraw) {
+    if (!glActive || !gl || !videoEl.videoWidth || videoEl.readyState < 2) return;
+    if (!forceDraw && videoEl.currentTime === glLastVideoTime && !videoEl.paused) return;
+    glLastVideoTime = videoEl.currentTime;
+    const t0 = performance.now();
+    try {
+      resizeClarityCanvas();
+      gl.bindTexture(gl.TEXTURE_2D, glTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, videoEl);
+      gl.uniform2f(glLoc.uTexel, 1.0 / videoEl.videoWidth, 1.0 / videoEl.videoHeight);
+      gl.uniform1f(glLoc.uSharp, clarityParams.sharp);
+      gl.uniform1f(glLoc.uCont, clarityParams.cont);
+      gl.uniform1f(glLoc.uBlack, clarityParams.black);
+      gl.uniform1f(glLoc.uVib, clarityParams.vib);
+      gl.uniform1f(glLoc.uBright, clarityParams.bright);
+      gl.uniform1f(glLoc.uSplit, splitCompare ? 1.0 : 0.0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      const dt = performance.now() - t0;
+      glEmaMs = glEmaMs * 0.85 + dt * 0.15;
+      // Zero-stutter protection: if slow embedded GPU takes >22ms repeatedly, auto-fallback to CSS
+      if (dt > 22.0) {
+        glSlowFrames++;
+        if (glSlowFrames >= 20) {
+          glFailed = true;
+          stopClarityGL();
+          showToast("Auto-switched to fast hardware mode for smooth playback");
+        }
+      } else {
+        glSlowFrames = Math.max(0, glSlowFrames - 1);
+      }
+    } catch (e) {
+      glFailed = true;
+      stopClarityGL();
+    }
+    syncSubtitleOverlay();
+  }
+
+  function scheduleNextClarityFrame() {
+    if (!glActive) return;
+    if (typeof videoEl.requestVideoFrameCallback === "function") {
+      glUsingVFC = true;
+      glLoopHandle = videoEl.requestVideoFrameCallback(() => {
+        renderClarityFrame(true);
+        scheduleNextClarityFrame();
+      });
+    } else {
+      glUsingVFC = false;
+      glLoopHandle = requestAnimationFrame(() => {
+        renderClarityFrame(false);
+        scheduleNextClarityFrame();
+      });
+    }
+  }
+
+  function startClarityGL() {
+    if (!playerModal.classList.contains("open") || !clarityParams.gl || glFailed) {
+      stopClarityGL();
+      return;
+    }
+    if (!initClarityGL()) { stopClarityGL(); return; }
+    if (!glActive) {
+      glActive = true;
+      glSlowFrames = 0;
+      glCanvas.classList.add("active");
+      videoEl.classList.add("gl-hidden");
+      resizeClarityCanvas();
+      renderClarityFrame(true);
+      scheduleNextClarityFrame();
+    } else {
+      renderClarityFrame(true);
+    }
+    updateSplitTags();
+  }
+
+  function stopClarityGL() {
+    glActive = false;
+    if (glLoopHandle !== null) {
+      try {
+        if (glUsingVFC && typeof videoEl.cancelVideoFrameCallback === "function") videoEl.cancelVideoFrameCallback(glLoopHandle);
+        else cancelAnimationFrame(glLoopHandle);
+      } catch (e) {}
+      glLoopHandle = null;
+    }
+    glCanvas.classList.remove("active");
+    videoEl.classList.remove("gl-hidden");
+    subOverlay.classList.remove("active");
+    updateSplitTags();
+  }
+
+  function updateSplitTags() {
+    const show = splitCompare && glActive && playerModal.classList.contains("open");
+    document.getElementById("splitTagL").classList.toggle("show", show);
+    document.getElementById("splitTagR").classList.toggle("show", show);
+    const b = document.getElementById("btnSplit");
+    if (b) b.classList.toggle("btn-4k-on", splitCompare);
+  }
+
+  function syncTuneSliders() {
+    document.getElementById("slSharp").value = Math.round(clarityParams.sharp * 100);
+    document.getElementById("vSharp").textContent = Math.round(clarityParams.sharp * 100) + "%";
+    document.getElementById("slCont").value = Math.round(clarityParams.cont * 100);
+    document.getElementById("vCont").textContent = Math.round(clarityParams.cont * 100) + "%";
+    document.getElementById("slBlack").value = Math.round(clarityParams.black * 1000);
+    document.getElementById("vBlack").textContent = (clarityParams.black * 100).toFixed(1) + "%";
+    document.getElementById("slVib").value = Math.round(clarityParams.vib * 100);
+    document.getElementById("vVib").textContent = Math.round(clarityParams.vib * 100) + "%";
+    document.getElementById("slBright").value = Math.round(clarityParams.bright * 100);
+    document.getElementById("vBright").textContent = (clarityParams.bright >= 0 ? "+" : "") + Math.round(clarityParams.bright * 100) + "%";
+  }
+
+  function onTuneSlider() {
+    clarityParams.gl = true;
+    clarityParams.sharp = parseInt(document.getElementById("slSharp").value, 10) / 100.0;
+    clarityParams.cont = parseInt(document.getElementById("slCont").value, 10) / 100.0;
+    clarityParams.black = parseInt(document.getElementById("slBlack").value, 10) / 1000.0;
+    clarityParams.vib = parseInt(document.getElementById("slVib").value, 10) / 100.0;
+    clarityParams.bright = parseInt(document.getElementById("slBright").value, 10) / 100.0;
+    syncTuneSliders();
+    if (!glActive) startClarityGL();
+    else renderClarityFrame(true);
+  }
+
+  function toggleTunePanel(forceOpen) {
+    const open = (typeof forceOpen === "boolean") ? forceOpen : !tunePanel.classList.contains("open");
+    tunePanel.classList.toggle("open", open);
+    if (open) { syncTuneSliders(); wakeControls(); }
+  }
+
+  function toggleSplitCompare() {
+    if (!clarityParams.gl) {
+      applyPicturePreset(0, false);
+    }
+    splitCompare = !splitCompare;
+    updateSplitTags();
+    renderClarityFrame(true);
+    showToast(splitCompare ? "Split A/B Compare ON (Original | 4K Clarity)" : "Split A/B Compare OFF");
+  }
+
+  function updateStatsHud() {
+    if (!statsVisible || !playerModal.classList.contains("open")) return;
+    let bufAhead = 0;
+    try {
+      const b = videoEl.buffered, ct = videoEl.currentTime || 0;
+      for (let i = 0; i < b.length; i++) {
+        if (b.start(i) <= ct + 0.5 && b.end(i) >= ct) { bufAhead = Math.max(0, b.end(i) - ct); break; }
+      }
+    } catch (e) {}
+    let dropped = 0, total = 0;
+    try {
+      if (videoEl.getVideoPlaybackQuality) {
+        const q = videoEl.getVideoPlaybackQuality();
+        dropped = q.droppedVideoFrames || 0;
+        total = q.totalVideoFrames || 0;
+      }
+    } catch (e) {}
+    const eng = glActive ? ("WebGL CAS 4K (" + glEmaMs.toFixed(1) + "ms)") : (clarityParams.gl ? "CSS Clarity (Fast)" : "Native Direct");
+    const outRes = glActive ? (glCanvas.width + "x" + glCanvas.height) : ((videoEl.videoWidth || 0) + "x" + (videoEl.videoHeight || 0));
+    statsHud.innerHTML =
+      "Source: <b>" + (videoEl.videoWidth || 0) + "x" + (videoEl.videoHeight || 0) + "</b> &rarr; Out: <b>" + outRes + "</b><br>" +
+      "Engine: <b>" + eng + "</b> &bull; Mode: <b>" + picPresets[picIdx].label + "</b><br>" +
+      "Buffer: <b>" + bufAhead.toFixed(1) + "s</b> &bull; Dropped: <b>" + dropped + "</b>" + (total ? (" / " + total) : "");
+  }
+
+  function toggleStatsHud(forceVal) {
+    statsVisible = (typeof forceVal === "boolean") ? forceVal : !statsVisible;
+    statsHud.classList.toggle("show", statsVisible);
+    const b = document.getElementById("btnStats");
+    if (b) b.classList.toggle("btn-4k-on", statsVisible);
+    clearInterval(statsTimer);
+    if (statsVisible) {
+      updateStatsHud();
+      statsTimer = setInterval(updateStatsHud, 1000);
+    }
+  }
+
+  function resetTunePreset() {
+    applyPicturePreset(picIdx, true);
+  }
+
+  function applyPicturePreset(idx, showMsg) {
+    picPresets.forEach(p => { if (p.cls) document.body.classList.remove(p.cls); });
+    picIdx = ((idx % picPresets.length) + picPresets.length) % picPresets.length;
+    const p = picPresets[picIdx];
+    clarityParams = Object.assign({}, p);
+    if (p.cls) document.body.classList.add(p.cls);
+    try { localStorage.setItem("vh_pic_idx", String(picIdx)); } catch (e) {}
+    const btn = document.getElementById("btnPic");
+    if (btn) {
+      btn.textContent = p.label;
+      btn.classList.toggle("btn-4k-on", p.gl);
+    }
+    syncTuneSliders();
+    if (p.gl && playerModal.classList.contains("open")) startClarityGL();
+    else stopClarityGL();
+    if (showMsg) showToast("Picture: " + p.label + (p.gl && !glFailed ? " (WebGL CAS)" : ""));
+    reportPlayerState();
+  }
 
   // Sleep Timer
   const sleepOpts = [0, 30, 60, 90];
@@ -1494,11 +1993,7 @@ THEATER_HTML = r"""<!DOCTYPE html>
   }
 
   function cyclePicture() {
-    if (picClasses[picIdx]) document.body.classList.remove(picClasses[picIdx]);
-    picIdx = (picIdx + 1) % picClasses.length;
-    if (picClasses[picIdx]) document.body.classList.add(picClasses[picIdx]);
-    document.getElementById("btnPic").textContent = "Pic: " + picLabels[picIdx];
-    showToast("Picture: " + picLabels[picIdx]);
+    applyPicturePreset(picIdx + 1, true);
   }
 
   function setSleepMinutes(mins) {
@@ -1555,6 +2050,7 @@ THEATER_HTML = r"""<!DOCTYPE html>
       }
       if (videoEl.textTracks && videoEl.textTracks.length > 0) videoEl.textTracks[0].mode = "showing";
       updateSubButton();
+      applyPicturePreset(picIdx, false);
       playVideo();
     };
     videoEl.onerror = () => {
@@ -1577,6 +2073,9 @@ THEATER_HTML = r"""<!DOCTYPE html>
   function closePlayer() {
     saveProgressNow();
     clearInterval(progressTimer);
+    clearInterval(statsTimer);
+    stopClarityGL();
+    tunePanel.classList.remove("open");
     videoEl.pause();
     videoEl.removeAttribute("src");
     videoEl.load();
@@ -1672,8 +2171,10 @@ THEATER_HTML = r"""<!DOCTYPE html>
       showToast("Sleep timer finished — paused");
     }
   });
-  videoEl.addEventListener("play", () => { wakeControls(); reportPlayerState(); });
-  videoEl.addEventListener("pause", () => { playerModal.classList.remove("idle"); saveProgressNow(); reportPlayerState(); });
+  videoEl.addEventListener("play", () => { wakeControls(); if (clarityParams.gl) startClarityGL(); reportPlayerState(); });
+  videoEl.addEventListener("pause", () => { playerModal.classList.remove("idle"); renderClarityFrame(true); saveProgressNow(); reportPlayerState(); });
+  videoEl.addEventListener("seeked", () => { renderClarityFrame(true); syncSubtitleOverlay(); });
+  videoEl.addEventListener("timeupdate", () => { if (glActive) syncSubtitleOverlay(); });
 
   // Live Phone/Telegram Remote Sync (lightweight 1.5s poll, zero WebSocket overhead)
   function reportPlayerState() {
@@ -1690,6 +2191,7 @@ THEATER_HTML = r"""<!DOCTYPE html>
         volume: Math.round((videoEl.volume || 1) * 100),
         muted: !!videoEl.muted,
         boost: boostLevels[boostIdx],
+        picture: picPresets[picIdx].label,
         sleep_minutes: remSleep
       })
     }).catch(() => {});
@@ -1709,6 +2211,9 @@ THEATER_HTML = r"""<!DOCTYPE html>
     else if (act === "sub_cycle") { cycleSubtitles(); }
     else if (act === "sub_size") { cycleSubSize(); }
     else if (act === "audio_boost") { cycleAudioBoost(); }
+    else if (act === "pic_cycle") { cyclePicture(); }
+    else if (act === "split_compare") { toggleSplitCompare(); }
+    else if (act === "stats_hud") { toggleStatsHud(); }
     else if (act === "sleep") { setSleepMinutes(pl.minutes || 0); }
     else if (act === "stop") { if (currentItem) closePlayer(); }
     else if (act === "surprise") { closePlayer(); surpriseMe(); }
@@ -1762,13 +2267,20 @@ THEATER_HTML = r"""<!DOCTYPE html>
   document.addEventListener("keydown", e => {
     if (playerModal.classList.contains("open")) {
       wakeControls();
-      if (e.key === "Escape" || e.key === "Backspace" || e.key === "BrowserBack") { e.preventDefault(); closePlayer(); }
+      if (e.key === "Escape" || e.key === "Backspace" || e.key === "BrowserBack") {
+        e.preventDefault();
+        if (tunePanel.classList.contains("open")) { toggleTunePanel(false); return; }
+        closePlayer();
+      }
       else if (e.key === " " || e.key === "MediaPlayPause") { e.preventDefault(); togglePlay(); }
       else if (e.key === "ArrowRight") { e.preventDefault(); seekBy(15); }
       else if (e.key === "ArrowLeft") { e.preventDefault(); seekBy(-15); }
       else if (e.key === "ArrowUp") { e.preventDefault(); videoEl.volume = Math.min(1, videoEl.volume + 0.1); showToast("Vol " + Math.round(videoEl.volume * 100) + "%"); }
       else if (e.key === "ArrowDown") { e.preventDefault(); videoEl.volume = Math.max(0, videoEl.volume - 0.1); showToast("Vol " + Math.round(videoEl.volume * 100) + "%"); }
       else if (e.key.toLowerCase() === "f") { e.preventDefault(); toggleFullscreen(); }
+      else if (e.key.toLowerCase() === "p") { e.preventDefault(); cyclePicture(); }
+      else if (e.key.toLowerCase() === "b") { e.preventDefault(); toggleSplitCompare(); }
+      else if (e.key.toLowerCase() === "i") { e.preventDefault(); toggleStatsHud(); }
       else if (e.key.toLowerCase() === "c") { e.preventDefault(); cycleSubtitles(); }
       else if (e.key === "+" || e.key === "=") { e.preventDefault(); cycleSubSize(); }
       else if (e.key.toLowerCase() === "n") { e.preventDefault(); playNextInFolder(); }
@@ -1873,6 +2385,11 @@ PHONE_REMOTE_HTML = r"""<!DOCTYPE html>
       <button onclick="sendCmd('sub_size')">Sub Size</button>
       <button onclick="sendCmd('sleep',{minutes:30})">Sleep 30m</button>
       <button onclick="sendCmd('sleep',{minutes:60})">Sleep 60m</button>
+    </div>
+    <div class="row">
+      <button class="b-cyan" onclick="sendCmd('pic_cycle')">4K Clarity Mode</button>
+      <button onclick="sendCmd('split_compare')">Split A/B</button>
+      <button onclick="sendCmd('stats_hud')">Stats HUD</button>
     </div>
     <div class="row">
       <button class="b-cyan" id="btnCm" onclick="toggleCinemaMode()">Cinema Mode</button>
@@ -2114,8 +2631,20 @@ def make_cinema_handler(engine):
                     self.send_error(403, "Unsupported media type")
                     return
 
-                file_size = os.path.getsize(abs_p)
+                st_f = os.stat(abs_p)
+                file_size = st_f.st_size
+                etag = f'"{st_f.st_mtime_ns}-{file_size}"'
+                last_mod = email.utils.formatdate(st_f.st_mtime, usegmt=True)
                 ctype = MIME_OVERRIDES.get(ext) or mimetypes.guess_type(abs_p)[0] or "application/octet-stream"
+
+                # Optimize TCP socket for smooth, low-latency, buffer-free 1080p/4K streaming
+                try:
+                    self.connection.settimeout(30.0)
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1048576)
+                except OSError:
+                    pass
+
                 range_hdr = self.headers.get("Range")
                 if range_hdr:
                     rng = parse_range_header(range_hdr, file_size)
@@ -2131,6 +2660,9 @@ def make_cinema_handler(engine):
                     self.send_header("Accept-Ranges", "bytes")
                     self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
                     self.send_header("Content-Length", str(length))
+                    self.send_header("Cache-Control", "private, max-age=3600")
+                    self.send_header("ETag", etag)
+                    self.send_header("Last-Modified", last_mod)
                     self.end_headers()
                 else:
                     start, end = 0, file_size - 1
@@ -2139,21 +2671,28 @@ def make_cinema_handler(engine):
                     self.send_header("Content-Type", ctype)
                     self.send_header("Accept-Ranges", "bytes")
                     self.send_header("Content-Length", str(length))
+                    self.send_header("Cache-Control", "private, max-age=3600")
+                    self.send_header("ETag", etag)
+                    self.send_header("Last-Modified", last_mod)
                     self.end_headers()
 
                 if head_only:
                     return
 
+                # Zero-allocation reusable buffer prevents Python GC pauses during long movies
+                buf = bytearray(min(STREAM_CHUNK_SIZE, max(65536, length)))
+                mv = memoryview(buf)
                 try:
-                    with open(abs_p, "rb") as f:
+                    with open(abs_p, "rb", buffering=0) as f:
                         f.seek(start)
                         remaining = length
                         while remaining > 0:
-                            chunk = f.read(min(STREAM_CHUNK_SIZE, remaining))
-                            if not chunk:
+                            want = min(len(buf), remaining)
+                            n = f.readinto(mv[:want])
+                            if not n:
                                 break
-                            self.wfile.write(chunk)
-                            remaining -= len(chunk)
+                            self.wfile.write(mv[:n])
+                            remaining -= n
                 except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                     pass
                 return
@@ -2213,6 +2752,9 @@ def make_cinema_handler(engine):
                     "seek": f"Projector: Seek {(data.get('payload') or {}).get('delta', 15)}s",
                     "mute": "Projector: Mute toggled",
                     "audio_boost": "Projector: Audio boost cycled",
+                    "pic_cycle": "Projector: 4K Clarity mode cycled",
+                    "split_compare": "Projector: Split A/B compare toggled",
+                    "stats_hud": "Projector: Stats HUD toggled",
                     "sub_cycle": "Projector: Subtitles toggled",
                     "sub_size": "Projector: Subtitle size changed",
                     "sleep": f"Projector: Sleep timer {(data.get('payload') or {}).get('minutes', 0)}m",

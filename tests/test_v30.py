@@ -474,6 +474,30 @@ class TestFullStackV19(unittest.TestCase):
         _, _, st_b = self._req("/api/remote/state", base=self.cin_url, token=None)
         self.assertEqual(json.loads(st_b.decode("utf-8"))["title"], "Interstellar (2014)")
 
+        # 9. 4K Clarity Engine (WebGL CAS + Split Compare + Stats HUD) & Zero-Loss Range Caching
+        req_rng = urllib.request.Request(
+            self.cin_url + "/stream?path=" + urllib.parse.quote(movie["rel"]),
+            headers={"Range": "bytes=0-15"},
+        )
+        with urllib.request.urlopen(req_rng, timeout=5) as r_rng:
+            self.assertEqual(r_rng.status, 206)
+            body_s = r_rng.read()
+            self.assertEqual(len(body_s), 16)
+            self.assertTrue(r_rng.headers.get("ETag"))
+            self.assertTrue(r_rng.headers.get("Last-Modified"))
+            self.assertIn("max-age=", r_rng.headers.get("Cache-Control", ""))
+
+        _, _, home_html = self._req("/", base=self.cin_url, token=None)
+        home_txt = home_html.decode("utf-8")
+        for marker in ("glCanvas", "initClarityGL", "toggleSplitCompare", "toggleStatsHud", "4K: Ultra", "FidelityFX CAS"):
+            self.assertIn(marker, home_txt)
+        rem_txt = rm_html.decode("utf-8")
+        self.assertIn("4K Clarity Mode", rem_txt)
+        self.assertIn("Split A/B", rem_txt)
+        st_pic, _, pic_b = self._req("/api/remote/cmd", method="POST", body={"action": "pic_cycle"}, base=self.cin_url, token=None)
+        self.assertEqual(st_pic, 200)
+        self.assertIn("4K Clarity", json.loads(pic_b.decode("utf-8"))["status"])
+
     def test_telegram_bot_dashboard_and_cinema_e2e(self):
         bot_cfg = {
             "DASH_URL": self.base_url,
