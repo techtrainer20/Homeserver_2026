@@ -73,7 +73,7 @@ DEFAULT_CONFIG = {
     "GEMINI_API_KEY": "",
     "GEMINI_MODEL": "gemini-2.5-flash",
     "GROQ_API_KEY": "",
-    "GROQ_MODEL": "llama-3.3-70b-versatile",
+    "GROQ_MODEL": "openai/gpt-oss-20b",
     "OPENROUTER_API_KEY": "",
     "OPENROUTER_MODEL": "openrouter/free",
     "MIN_AVAIL_RAM_MB": "95",
@@ -630,15 +630,25 @@ def diagnose_with_ai(snapshot, cfg):
                 res["provider"] = label
                 return res
             if prov == "groq" and cfg.get("GROQ_API_KEY"):
-                res, label = _call_openai_compat(
-                    prompt,
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    cfg["GROQ_API_KEY"],
-                    cfg.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
-                    "Groq Free",
-                )
-                res["provider"] = label
-                return res
+                g_models = [cfg.get("GROQ_MODEL", "openai/gpt-oss-20b")]
+                for gm in ("openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b"):
+                    if gm not in g_models:
+                        g_models.append(gm)
+                g_err = ""
+                for gm in g_models:
+                    try:
+                        res, label = _call_openai_compat(
+                            prompt,
+                            "https://api.groq.com/openai/v1/chat/completions",
+                            cfg["GROQ_API_KEY"],
+                            gm,
+                            "Groq Free",
+                        )
+                        res["provider"] = label
+                        return res
+                    except Exception as ge:
+                        g_err = str(ge)
+                raise RuntimeError(g_err or "Groq failed")
             if prov == "openrouter" and cfg.get("OPENROUTER_API_KEY"):
                 res, label = _call_openai_compat(
                     prompt,
