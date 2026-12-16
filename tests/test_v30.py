@@ -2,6 +2,7 @@
 """Automated verification suite for homeserver_2026 v2.0 (Dashboard, Remote, Bot, Auth & Projector Cinema)."""
 
 import ast
+import datetime
 import importlib.util
 import json
 import os
@@ -216,10 +217,58 @@ class TestFullStackV19(unittest.TestCase):
             return r.status, dict(r.headers), r.read()
 
     def test_versions(self):
-        self.assertEqual(self.dash.DASHBOARD_VERSION, "2.0")
+        self.assertEqual(self.dash.DASHBOARD_VERSION, "3.0")
         self.assertEqual(self.cinema.CINEMA_VERSION, "2.0")
-        self.assertEqual(self.bot.BOT_VERSION, "2.0")
+        self.assertEqual(self.bot.BOT_VERSION, "3.0")
         self.assertEqual(self.auth.AUTH_ALERT_VERSION, "2.0")
+
+    def test_event_celebration_and_2027_fireworks(self):
+        # Normal day -> None (0% CPU)
+        self.assertIsNone(self.dash.detect_active_celebration([], now=datetime.datetime(2026, 12, 16, 14, 0), override_mode="auto"))
+
+        # Christmas 2026
+        xmas = self.dash.detect_active_celebration([], now=datetime.datetime(2026, 12, 25, 10, 0))
+        self.assertEqual(xmas["key"], "christmas")
+        self.assertEqual(xmas["theme"]["effect"], "snow")
+
+        # New Year's Eve 2026 live countdown to 2027
+        nye = self.dash.detect_active_celebration([], now=datetime.datetime(2026, 12, 31, 23, 55, 0))
+        self.assertEqual(nye["key"], "newyear")
+        self.assertIn("COUNTDOWN TO 2027: 00h 05m 00s", nye["greeting"])
+        self.assertEqual(nye["theme"]["effect"], "fireworks")
+
+        # New Year's Day 2027 fireworks
+        nyd = self.dash.detect_active_celebration([], now=datetime.datetime(2027, 1, 1, 0, 1, 0))
+        self.assertEqual(nyd["key"], "newyear")
+        self.assertIn("HAPPY NEW YEAR 2027!", nyd["greeting"])
+
+        # Pongal & Republic Day
+        self.assertEqual(self.dash.detect_active_celebration([], now=datetime.datetime(2027, 1, 15, 9, 0))["key"], "pongal")
+        self.assertEqual(self.dash.detect_active_celebration([], now=datetime.datetime(2027, 1, 26, 9, 0))["key"], "tricolor")
+
+        # Custom events from dashboard_events.json (Diwali & Birthday)
+        diwali = self.dash.detect_active_celebration(
+            [{"title": "Deepavali 2027", "days_left": 0}],
+            now=datetime.datetime(2027, 10, 29, 18, 0),
+        )
+        self.assertEqual(diwali["key"], "diwali")
+        bday = self.dash.detect_active_celebration(
+            [{"title": "Vicky Birthday", "days_left": 0}],
+            now=datetime.datetime(2027, 5, 10, 9, 0),
+        )
+        self.assertEqual(bday["key"], "birthday")
+
+        # Manual preview & off overrides
+        prev = self.dash.detect_active_celebration([], now=datetime.datetime(2026, 12, 16, 14, 0), override_mode="newyear")
+        self.assertEqual(prev["key"], "newyear")
+        self.assertIn("2027", prev["greeting"])
+        self.assertIsNone(self.dash.detect_active_celebration([], now=datetime.datetime(2027, 1, 1, 0, 1), override_mode="off"))
+
+        # HTTP POST /api/celebration + Telegram /celebrate
+        code, _, res_b = self._req("/api/celebration", method="POST", body={"mode": "newyear"})
+        self.assertEqual(code, 200)
+        self.assertIn("NEWYEAR", json.loads(res_b.decode("utf-8"))["status"])
+        self.assertEqual(self.dash.STATE.celebration_mode, "newyear")
 
     def test_deep_merge_config_and_health_score(self):
         merged = self.dash.deep_merge_config(
@@ -250,7 +299,7 @@ class TestFullStackV19(unittest.TestCase):
         code, _, html_b = self._req("/")
         html_s = html_b.decode("utf-8")
         self.assertEqual(code, 200)
-        self.assertIn("Wall Dashboard Control v2.0", html_s)
+        self.assertIn("Wall Dashboard Control v3.0", html_s)
         self.assertIn("Projector Cinema (:8096)", html_s)
         self.assertIn("Projector Remote (:8096)", html_s)
         self.assertIn("setRotationPaused(false)", html_s)
@@ -430,8 +479,10 @@ class TestFullStackV19(unittest.TestCase):
             "DASH_TOKEN": "TEST_SECRET_TOKEN_19",
             "CINEMA_URL": self.cin_url,
         }
-        self.assertIn("Wall Dashboard v2.0", self.bot.cmd_dash(bot_cfg))
+        self.assertIn("Wall Dashboard v3.0", self.bot.cmd_dash(bot_cfg))
         self.assertIn("Health Score:", self.bot.cmd_health(bot_cfg))
+        self.assertIn("NEWYEAR", self.bot.cmd_celebrate(bot_cfg, "newyear"))
+        self.assertIn("AUTO", self.bot.cmd_celebrate(bot_cfg, "auto"))
         self.assertIn("paused", self.bot.cmd_pause(bot_cfg).lower())
         self.assertIn("playing", self.bot.cmd_play(bot_cfg).lower())
         self.assertIn("paused", self.bot.cmd_slide(bot_cfg, "pause").lower())
@@ -451,6 +502,7 @@ class TestFullStackV19(unittest.TestCase):
         dash_kb = json.dumps(self.bot.build_dash_keyboard())
         self.assertIn("dash:play", dash_kb)
         self.assertIn("dash:pause", dash_kb)
+        self.assertIn("cel:newyear", dash_kb)
         cin_kb = json.dumps(self.bot.build_cinema_keyboard())
         self.assertIn("cin:play", cin_kb)
         self.assertIn("cin:pause", cin_kb)

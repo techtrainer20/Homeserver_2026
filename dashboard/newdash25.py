@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-newdash25.py (v2.0) - Redesigned, Modular, Low-overhead Fullscreen Dashboard
+newdash25.py (v3.0) - Redesigned, Modular, Low-overhead Fullscreen Dashboard
 Engineered for Lenovo S10e (Debian i686, 1024x576 resolution, ~1GB RAM).
 Strictly BMP-compliant (U+0000 to U+FFFF) for Debian 32-bit Tcl/Tk.
 """
 
-DASHBOARD_VERSION = "2.0"
+DASHBOARD_VERSION = "3.0"
 
 import os
 import sys
@@ -487,6 +487,248 @@ THEMES = {
     }
 }
 
+# ================= EVENT & FESTIVAL CELEBRATION ENGINE (v3.0) =================
+CELEBRATION_THEMES = {
+    "newyear": {
+        "label": "New Year Fireworks",
+        "effect": "fireworks",
+        "bg": "#050816",
+        "card_bg": "#0E1530",
+        "card_border": "#FACC15",
+        "fg": "#FFFBEB",
+        "fg_sub": "#CBD5E1",
+        "accent": "#FACC15",
+        "news_bg": "#040610",
+        "alert_bg": "#B45309",
+        "banner_bg": "#1E1B4B",
+        "banner_fg": "#FDE047",
+        "colors": ["#FACC15", "#38BDF8", "#F472B6", "#34D399", "#FB923C", "#E879F9"],
+    },
+    "christmas": {
+        "label": "Christmas Snow",
+        "effect": "snow",
+        "bg": "#07140E",
+        "card_bg": "#10231B",
+        "card_border": "#DC2626",
+        "fg": "#F8FAFC",
+        "fg_sub": "#A7F3D0",
+        "accent": "#EF4444",
+        "news_bg": "#050E0A",
+        "alert_bg": "#991B1B",
+        "banner_bg": "#7F1D1D",
+        "banner_fg": "#FEF08A",
+        "colors": ["#FFFFFF", "#E0F2FE", "#BAE6FD", "#FDE047"],
+    },
+    "diwali": {
+        "label": "Diwali Fireworks",
+        "effect": "diya_fireworks",
+        "bg": "#14070D",
+        "card_bg": "#240F19",
+        "card_border": "#F59E0B",
+        "fg": "#FFFBEB",
+        "fg_sub": "#FDE68A",
+        "accent": "#F59E0B",
+        "news_bg": "#0C0408",
+        "alert_bg": "#B45309",
+        "banner_bg": "#451A03",
+        "banner_fg": "#FDE047",
+        "colors": ["#FACC15", "#FB923C", "#F59E0B", "#F43F5E", "#FEF08A"],
+    },
+    "pongal": {
+        "label": "Pongal Harvest",
+        "effect": "confetti",
+        "bg": "#0B160C",
+        "card_bg": "#152617",
+        "card_border": "#F59E0B",
+        "fg": "#FEFCE8",
+        "fg_sub": "#BBF7D0",
+        "accent": "#FBBF24",
+        "news_bg": "#070F08",
+        "alert_bg": "#B45309",
+        "banner_bg": "#14532D",
+        "banner_fg": "#FDE047",
+        "colors": ["#FACC15", "#34D399", "#FB923C", "#FEF08A", "#4ADE80"],
+    },
+    "tricolor": {
+        "label": "National Tricolor",
+        "effect": "tricolor",
+        "bg": "#07101F",
+        "card_bg": "#101E36",
+        "card_border": "#FB923C",
+        "fg": "#F8FAFC",
+        "fg_sub": "#CBD5E1",
+        "accent": "#FB923C",
+        "news_bg": "#050A14",
+        "alert_bg": "#C2410C",
+        "banner_bg": "#172554",
+        "banner_fg": "#FFFFFF",
+        "colors": ["#FF9933", "#FFFFFF", "#138808", "#38BDF8"],
+    },
+    "eid": {
+        "label": "Eid Starlight",
+        "effect": "stars",
+        "bg": "#051412",
+        "card_bg": "#0C2622",
+        "card_border": "#FBBF24",
+        "fg": "#F0FDFA",
+        "fg_sub": "#99F6E4",
+        "accent": "#FBBF24",
+        "news_bg": "#030D0B",
+        "alert_bg": "#0F766E",
+        "banner_bg": "#064E3B",
+        "banner_fg": "#FDE047",
+        "colors": ["#FDE047", "#5EEAD4", "#FFFFFF", "#FBBF24"],
+    },
+    "birthday": {
+        "label": "Birthday Confetti",
+        "effect": "confetti",
+        "bg": "#130A1C",
+        "card_bg": "#211230",
+        "card_border": "#F472B6",
+        "fg": "#FDF4FF",
+        "fg_sub": "#F5D0FE",
+        "accent": "#F472B6",
+        "news_bg": "#0B0611",
+        "alert_bg": "#BE185D",
+        "banner_bg": "#701A75",
+        "banner_fg": "#FEF08A",
+        "colors": ["#F472B6", "#FACC15", "#38BDF8", "#A78BFA", "#34D399"],
+    },
+    "festival": {
+        "label": "Festival Celebration",
+        "effect": "diya_fireworks",
+        "bg": "#140C08",
+        "card_bg": "#24160F",
+        "card_border": "#F59E0B",
+        "fg": "#FFFBEB",
+        "fg_sub": "#FDE68A",
+        "accent": "#F59E0B",
+        "news_bg": "#0C0704",
+        "alert_bg": "#B45309",
+        "banner_bg": "#451A03",
+        "banner_fg": "#FDE047",
+        "colors": ["#FACC15", "#FB923C", "#F472B6", "#38BDF8"],
+    },
+}
+
+VALID_CELEBRATION_MODES = ("auto", "off") + tuple(CELEBRATION_THEMES.keys())
+
+
+def _match_event_to_celebration(title, now_dt):
+    low = (title or "").lower()
+    if any(k in low for k in ("new year", "puthandu")):
+        yr = now_dt.year + 1 if (now_dt.month == 12 and now_dt.day == 31) else now_dt.year
+        lbl = f"HAPPY {title.upper()}!" if "puthandu" in low else f"HAPPY NEW YEAR {yr}!"
+        return "newyear", lbl
+    if "christmas" in low or "xmas" in low:
+        return "christmas", "MERRY CHRISTMAS!"
+    if any(k in low for k in ("diwali", "deepavali", "karthigai")):
+        return "diwali", f"HAPPY {title.upper()}!"
+    if "pongal" in low:
+        return "pongal", f"HAPPY {title.upper()}!"
+    if any(k in low for k in ("republic", "independence", "gandhi")):
+        return "tricolor", f"HAPPY {title.upper()}!"
+    if any(k in low for k in ("eid", "ramzan", "bakrid", "milad")):
+        return "eid", f"{title.upper()} MUBARAK!"
+    if any(k in low for k in ("birthday", "bday", "anniversary", "wedding")):
+        return "birthday", f"HAPPY {title.upper()}!"
+    return "festival", f"TODAY: {title.upper()}"
+
+
+def detect_active_celebration(events=None, now=None, override_mode="auto"):
+    """Determine if a festival/event celebration theme & animation should be active."""
+    dt = now or datetime.datetime.now()
+    mode = str(override_mode or "auto").strip().lower()
+    if mode == "off":
+        return None
+    if mode in CELEBRATION_THEMES:
+        next_yr = dt.year + 1 if dt.month >= 11 else dt.year
+        default_greetings = {
+            "newyear": f"HAPPY NEW YEAR {next_yr}!",
+            "christmas": "MERRY CHRISTMAS!",
+            "diwali": "HAPPY DIWALI / DEEPAVALI!",
+            "pongal": "HAPPY PONGAL!",
+            "tricolor": "HAPPY REPUBLIC DAY!",
+            "eid": "EID MUBARAK!",
+            "birthday": "HAPPY BIRTHDAY!",
+            "festival": "FESTIVAL CELEBRATION!",
+        }
+        return {
+            "key": mode,
+            "greeting": safe_tcl(default_greetings.get(mode, "CELEBRATION!")),
+            "countdown": False,
+            "preview": True,
+            "theme": CELEBRATION_THEMES[mode],
+        }
+
+    # Auto mode: 1. Check today's events from dashboard_events.json
+    for ev in (events or []):
+        if ev.get("days_left") == 0:
+            key, greet = _match_event_to_celebration(ev.get("title", ""), dt)
+            return {
+                "key": key,
+                "greeting": safe_tcl(greet),
+                "countdown": False,
+                "preview": False,
+                "theme": CELEBRATION_THEMES[key],
+            }
+
+    # Auto mode: 2. Built-in calendar triggers (including New Year's Eve live countdown!)
+    m, d = dt.month, dt.day
+    if m == 12 and d == 31 and dt.hour >= 18:
+        nxt_yr = dt.year + 1
+        midnight = datetime.datetime(nxt_yr, 1, 1, 0, 0, 0)
+        rem = max(0, int((midnight - dt).total_seconds()))
+        hh, mm, ss = rem // 3600, (rem % 3600) // 60, rem % 60
+        return {
+            "key": "newyear",
+            "greeting": safe_tcl(f"COUNTDOWN TO {nxt_yr}: {hh:02d}h {mm:02d}m {ss:02d}s"),
+            "countdown": True,
+            "preview": False,
+            "theme": CELEBRATION_THEMES["newyear"],
+        }
+    if m == 1 and d in (1, 2):
+        return {
+            "key": "newyear",
+            "greeting": safe_tcl(f"HAPPY NEW YEAR {dt.year}!"),
+            "countdown": False,
+            "preview": False,
+            "theme": CELEBRATION_THEMES["newyear"],
+        }
+    if m == 12 and d in (24, 25):
+        return {
+            "key": "christmas",
+            "greeting": "MERRY CHRISTMAS!",
+            "countdown": False,
+            "preview": False,
+            "theme": CELEBRATION_THEMES["christmas"],
+        }
+    if m == 1 and d in (14, 15, 16, 17):
+        return {
+            "key": "pongal",
+            "greeting": "HAPPY PONGAL!",
+            "countdown": False,
+            "preview": False,
+            "theme": CELEBRATION_THEMES["pongal"],
+        }
+    if m == 1 and d == 26:
+        return {
+            "key": "tricolor",
+            "greeting": "HAPPY REPUBLIC DAY!",
+            "countdown": False,
+            "preview": False,
+            "theme": CELEBRATION_THEMES["tricolor"],
+        }
+    if m == 8 and d == 15:
+        return {
+            "key": "tricolor",
+            "greeting": "HAPPY INDEPENDENCE DAY!",
+            "countdown": False,
+            "preview": False,
+            "theme": CELEBRATION_THEMES["tricolor"],
+        }
+    return None
+
 SECURITY_STATE_FILE = "/var/lib/vickyhome-tgbot/security_state.json"
 CORE_SERVICE_SPECS = [
     ("AGH", "AdGuardHome.service"),
@@ -500,7 +742,7 @@ CORE_SERVICE_SPECS = [
 # ================= STATE HOLDER =================
 class DashboardState:
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.weather = {
             "temp": "--",
             "feels": "--",
@@ -589,6 +831,9 @@ class DashboardState:
         self.page_switch_req = None
         self.theme_switch_req = None
         self.time_fmt_toggle_req = False
+        self.celebration_mode = "auto"
+        self.celebration_req = None
+        self.active_celebration = None
         self.brightness_level = 1.0
         self.space = {
             "live": None,
@@ -2572,6 +2817,8 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
                     "night_mode": STATE.night_mode_active,
                     "night_sleep": STATE.night_sleep_active,
                     "theme": CONFIG.get("theme", "auto"),
+                    "celebration_mode": STATE.celebration_mode,
+                    "active_celebration": STATE.active_celebration,
                     "time_format_24h": CONFIG.get("time_format_24h", False),
                     "brightness": STATE.brightness_level,
                     "timer_remaining": STATE.timer_seconds_remaining,
@@ -2795,6 +3042,22 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
     </div>
 
     <div class="card">
+      <h2>Event &amp; Festival Theme <span id="celLbl" style="color:#FACC15;font-size:0.72rem;">AUTO</span></h2>
+      <div class="btn-row">
+        <button class="btn-muted" onclick="setCelebration('auto')">Auto</button>
+        <button class="btn-amber" onclick="setCelebration('newyear')">2027 Fireworks</button>
+        <button class="btn-green" onclick="setCelebration('christmas')">Christmas</button>
+      </div>
+      <div class="btn-row" style="margin-top:6px;">
+        <button class="btn-muted" onclick="setCelebration('diwali')">Diwali</button>
+        <button class="btn-muted" onclick="setCelebration('pongal')">Pongal</button>
+        <button class="btn-muted" onclick="setCelebration('tricolor')">Tricolor</button>
+        <button class="btn-muted" onclick="setCelebration('birthday')">Birthday</button>
+        <button class="btn-red" onclick="setCelebration('off')">Off</button>
+      </div>
+    </div>
+
+    <div class="card">
       <h2>Countdown Timer <span id="tmrLbl" style="color:#FBBF24;"></span></h2>
       <div class="btn-row">
         <button onclick="setTimer(60)">1m</button>
@@ -2932,6 +3195,7 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
   function toggleTimeFmt() {{ postApi("time_format", {{}}); }}
   function toggleNightSleep() {{ postApi("night_sleep", {{}}); }}
   function setTheme(t) {{ postApi("theme", {{theme: t}}); }}
+  function setCelebration(m) {{ postApi("celebration", {{mode: m}}); }}
   function setTimer(secs) {{ postApi("timer", {{seconds: secs}}); }}
   function setCustomTimer() {{
     const m = parseInt(document.getElementById("customMin").value || "0", 10);
@@ -3061,6 +3325,8 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
         document.getElementById("btnPlay").style.opacity = d.rotation_paused ? "1" : "0.65";
         document.getElementById("btnPause").style.opacity = d.rotation_paused ? "0.65" : "1";
         document.getElementById("btnSleep").textContent = d.night_sleep ? "Wake Screen" : "Night Clock";
+        const celEl = document.getElementById("celLbl");
+        if (celEl) celEl.textContent = (d.active_celebration || d.celebration_mode || "auto").toUpperCase();
         const briPct = Math.round((d.brightness || 1.0) * 100);
         document.getElementById("briSlider").value = briPct;
         document.getElementById("briLbl").textContent = briPct + "%";
@@ -3207,6 +3473,14 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
                     resp = {"status": f"Theme set to {th.upper()}"}
                 else:
                     resp = {"error": "Invalid theme"}
+            elif endpoint == "celebration":
+                cm = str(data.get("mode", "auto")).strip().lower()
+                if cm in VALID_CELEBRATION_MODES:
+                    STATE.celebration_mode = cm
+                    STATE.celebration_req = cm
+                    resp = {"status": f"Celebration set to {cm.upper()}"}
+                else:
+                    resp = {"error": "Invalid celebration mode"}
             elif endpoint == "night_sleep":
                 if "enabled" in data:
                     STATE.night_sleep_toggle_req = bool(data["enabled"])
@@ -3567,6 +3841,8 @@ class DashboardApp:
         root.bind("<D>", lambda e: self.toggle_night_sleep())
         root.bind("<r>", lambda e: self.reload_live_config(from_disk=True))
         root.bind("<R>", lambda e: self.reload_live_config(from_disk=True))
+        root.bind("<e>", lambda e: self.cycle_celebration())
+        root.bind("<E>", lambda e: self.cycle_celebration())
         for num_i in range(1, 8):
             root.bind(f"<KeyPress-{num_i}>", lambda e, n=num_i: self._on_num_key(n))
         root.bind("<Key>", lambda e: self.on_any_keypress(e))
@@ -3613,6 +3889,10 @@ class DashboardApp:
         self._photos_toggle_box = None
         self._rot_cursor = 0
         self._p4_ev_sig = None
+        self._active_cel = None
+        self._cel_fx_after = None
+        self._cel_particles = []
+        self._cel_rockets = []
 
         self.update_clock()
         self.update_weather_display()
@@ -4191,6 +4471,11 @@ class DashboardApp:
             if STATE.config_reload_req:
                 req_cfg_reload = True
                 STATE.config_reload_req = False
+            req_cel = STATE.celebration_req
+            if req_cel is not None:
+                STATE.celebration_req = None
+            cel_mode_now = STATE.celebration_mode
+            ev_snap = list(STATE.events)
             active_msg = None
             flight_hdr = None
             sec_armed = bool(STATE.system.get("security_armed", False))
@@ -4248,6 +4533,8 @@ class DashboardApp:
             passes = STATE.space.get("passes") or []
             nxt = (self._sky_pinned_idx + 1) % max(1, len(passes[:3]))
             self.select_sky_pass(nxt)
+
+        self._sync_celebration(ev_snap, now, cel_mode_now, force_apply=(req_cel is not None))
 
         if STATE.night_sleep_active:
             sleep_clock = t_str if is_24h else f"{t_str} {now.strftime('%p')}"
@@ -5404,6 +5691,7 @@ class DashboardApp:
                         )
                     self.slideshow_canvas.lift(self.photo_caption_bg_id)
                     self.slideshow_canvas.lift(self.photo_caption_id)
+                    self.slideshow_canvas.tag_raise("fx")
 
                 except Exception as e:
                     log_msg(f"Corrupted image skip: {e}")
@@ -5775,9 +6063,218 @@ class DashboardApp:
             if isinstance(child, tk.Frame):
                 self._retheme_descendants(child, card_bg)
 
+    def cycle_celebration(self):
+        order = ["auto", "newyear", "christmas", "diwali", "pongal", "tricolor", "birthday", "off"]
+        with STATE.lock:
+            cur = STATE.celebration_mode if STATE.celebration_mode in order else "auto"
+            nxt = order[(order.index(cur) + 1) % len(order)]
+            STATE.celebration_mode = nxt
+            STATE.celebration_req = nxt
+            ev_snap = list(STATE.events)
+        self._sync_celebration(ev_snap, datetime.datetime.now(), nxt, force_apply=True)
+
+    def _sync_celebration(self, events_snap, now_dt, mode_str, force_apply=False):
+        cel = detect_active_celebration(events_snap, now=now_dt, override_mode=mode_str)
+        prev_key = self._active_cel["key"] if self._active_cel else None
+        new_key = cel["key"] if cel else None
+        self._active_cel = cel
+        with STATE.lock:
+            STATE.active_celebration = new_key
+
+        if new_key != prev_key or force_apply:
+            if cel is not None:
+                self.apply_theme(f"cel:{new_key}")
+                self._cel_particles.clear()
+                self._cel_rockets.clear()
+                if self._cel_fx_after is None:
+                    self._tick_celebration_fx()
+            else:
+                if self._cel_fx_after is not None:
+                    try:
+                        self.root.after_cancel(self._cel_fx_after)
+                    except Exception:
+                        pass
+                    self._cel_fx_after = None
+                self._cel_particles.clear()
+                self._cel_rockets.clear()
+                try:
+                    self.slideshow_canvas.delete("fx")
+                except Exception:
+                    pass
+                pref = str(CONFIG.get("theme", "auto")).lower()
+                if pref in ("day", "evening", "night", "oled"):
+                    self.apply_theme(pref)
+                else:
+                    self._apply_auto_theme_now()
+
+    def _tick_celebration_fx(self):
+        self._cel_fx_after = None
+        cel = self._active_cel
+        if cel is None:
+            try:
+                self.slideshow_canvas.delete("fx")
+            except Exception:
+                pass
+            return
+
+        c = self.slideshow_canvas
+        if STATE.active_page != 0 or STATE.night_sleep_active:
+            c.delete("fx")
+            self._cel_fx_after = self.root.after(400, self._tick_celebration_fx)
+            return
+
+        w, h = self.right_w, self.top_h
+        th = cel["theme"]
+        effect = th.get("effect", "fireworks")
+        palette = th.get("colors", ["#FACC15", "#38BDF8", "#F472B6", "#34D399"])
+
+        c.delete("fx")
+
+        if effect in ("fireworks", "diya_fireworks"):
+            # Launch new firework bursts smoothly (max 3 rockets / 38 sparks -> ultra-low Atom CPU!)
+            if len(self._cel_rockets) < 2 and len(self._cel_particles) < 24 and random.random() < 0.24:
+                self._cel_rockets.append({
+                    "x": random.randint(int(w * 0.14), int(w * 0.86)),
+                    "y": float(h - 10),
+                    "ty": random.randint(int(h * 0.18), int(h * 0.52)),
+                    "vy": -random.uniform(14.0, 20.0),
+                    "col": random.choice(palette),
+                })
+
+            next_rockets = []
+            for rk in self._cel_rockets:
+                rk["y"] += rk["vy"]
+                c.create_line(rk["x"], rk["y"], rk["x"], rk["y"] + 12, fill=rk["col"], width=2, tags="fx")
+                if rk["y"] <= rk["ty"]:
+                    burst_col = rk["col"]
+                    alt_col = random.choice(palette)
+                    spokes = 12 if effect == "fireworks" else 10
+                    for i_s in range(spokes):
+                        ang = (2.0 * math.pi * i_s) / spokes + random.uniform(-0.15, 0.15)
+                        spd = random.uniform(2.8, 6.2)
+                        self._cel_particles.append({
+                            "x": float(rk["x"]),
+                            "y": float(rk["y"]),
+                            "vx": math.cos(ang) * spd,
+                            "vy": math.sin(ang) * spd,
+                            "life": random.randint(10, 16),
+                            "col": burst_col if i_s % 2 == 0 else alt_col,
+                            "r": random.choice((2, 3)),
+                        })
+                else:
+                    next_rockets.append(rk)
+            self._cel_rockets = next_rockets
+
+            if effect == "diya_fireworks" and len(self._cel_particles) < 34 and random.random() < 0.35:
+                self._cel_particles.append({
+                    "x": float(random.randint(20, max(25, w - 20))),
+                    "y": float(h - 6),
+                    "vx": random.uniform(-0.8, 0.8),
+                    "vy": -random.uniform(2.0, 4.5),
+                    "life": random.randint(14, 22),
+                    "col": random.choice(["#FACC15", "#FB923C", "#FEF08A"]),
+                    "r": 2,
+                })
+
+            next_p = []
+            for p in self._cel_particles[:42]:
+                p["x"] += p["vx"]
+                p["y"] += p["vy"]
+                p["vy"] += 0.22 if effect == "fireworks" else 0.12
+                p["vx"] *= 0.96
+                p["life"] -= 1
+                if p["life"] > 0 and 0 <= p["x"] <= w and 0 <= p["y"] <= h:
+                    r = p["r"] if p["life"] > 4 else 1
+                    c.create_oval(p["x"] - r, p["y"] - r, p["x"] + r, p["y"] + r, fill=p["col"], outline="", tags="fx")
+                    if p["life"] > 8:
+                        c.create_line(p["x"], p["y"], p["x"] - p["vx"] * 1.4, p["y"] - p["vy"] * 1.4, fill=p["col"], width=1, tags="fx")
+                    next_p.append(p)
+            self._cel_particles = next_p
+
+        elif effect == "snow":
+            if len(self._cel_particles) < 28:
+                self._cel_particles.append({
+                    "x": float(random.randint(8, max(12, w - 8))),
+                    "y": float(random.randint(-20, 10)),
+                    "vx": random.uniform(-0.9, 0.9),
+                    "vy": random.uniform(1.8, 3.8),
+                    "r": random.choice((2, 3, 4)),
+                    "col": random.choice(palette),
+                })
+            next_p = []
+            for p in self._cel_particles:
+                p["x"] += p["vx"] + math.sin(p["y"] * 0.04) * 0.6
+                p["y"] += p["vy"]
+                if p["y"] <= h + 6:
+                    r = p["r"]
+                    c.create_oval(p["x"] - r, p["y"] - r, p["x"] + r, p["y"] + r, fill=p["col"], outline="", tags="fx")
+                    next_p.append(p)
+            self._cel_particles = next_p
+
+        elif effect in ("confetti", "tricolor"):
+            if len(self._cel_particles) < 30:
+                self._cel_particles.append({
+                    "x": float(random.randint(10, max(14, w - 10))),
+                    "y": float(random.randint(-18, 10)),
+                    "vx": random.uniform(-1.2, 1.2),
+                    "vy": random.uniform(2.5, 5.0),
+                    "col": random.choice(palette),
+                    "w": random.randint(4, 7),
+                    "h": random.randint(3, 5),
+                })
+            next_p = []
+            for p in self._cel_particles:
+                p["x"] += p["vx"]
+                p["y"] += p["vy"]
+                if p["y"] <= h + 8:
+                    c.create_rectangle(p["x"], p["y"], p["x"] + p["w"], p["y"] + p["h"], fill=p["col"], outline="", tags="fx")
+                    next_p.append(p)
+            self._cel_particles = next_p
+
+        else:  # stars
+            if len(self._cel_particles) < 24:
+                self._cel_particles.append({
+                    "x": float(random.randint(16, max(20, w - 16))),
+                    "y": float(random.randint(52, max(60, h - 42))),
+                    "life": random.randint(10, 22),
+                    "max_life": 22,
+                    "col": random.choice(palette),
+                })
+            next_p = []
+            for p in self._cel_particles:
+                p["life"] -= 1
+                if p["life"] > 0:
+                    r = 4 if (p["life"] % 6) < 3 else 2
+                    x, y, col = p["x"], p["y"], p["col"]
+                    c.create_line(x - r, y, x + r, y, fill=col, width=1.5, tags="fx")
+                    c.create_line(x, y - r, x, y + r, fill=col, width=1.5, tags="fx")
+                    next_p.append(p)
+            self._cel_particles = next_p
+
+        # Festive greeting pill at top of right-side slideshow canvas (BMP-safe!)
+        greet = safe_tcl(f"\u2605  {cel['greeting']}  \u2605")
+        txt_id = c.create_text(
+            w // 2, 22, text=greet, fill=th.get("banner_fg", "#FDE047"),
+            font=("DejaVu Sans", 12, "bold"), anchor="center", tags="fx"
+        )
+        bb = c.bbox(txt_id)
+        if bb:
+            bg_id = c.create_rectangle(
+                bb[0] - 12, bb[1] - 5, bb[2] + 12, bb[3] + 5,
+                fill=th.get("banner_bg", "#1E1B4B"),
+                outline=th.get("accent", "#FACC15"), width=2, tags="fx"
+            )
+            c.tag_lower(bg_id, txt_id)
+
+        self._cel_fx_after = self.root.after(85, self._tick_celebration_fx)
+
     def apply_theme(self, theme_name):
         self.current_theme_name = theme_name
-        self.theme = THEMES.get(theme_name, THEMES["day"])
+        if isinstance(theme_name, str) and theme_name.startswith("cel:"):
+            ckey = theme_name[4:]
+            self.theme = CELEBRATION_THEMES.get(ckey, THEMES["day"])
+        else:
+            self.theme = THEMES.get(theme_name, THEMES["day"])
 
         bg = self.theme["bg"]
         card_bg = self.theme["card_bg"]

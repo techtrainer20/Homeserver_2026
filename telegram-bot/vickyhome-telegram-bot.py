@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Hardened, read-only 2-way Telegram monitoring, interactive remote & cinema bot for vickyhome (v2.0)."""
+"""Hardened, read-only 2-way Telegram monitoring, interactive remote, cinema & celebration bot for vickyhome (v3.0)."""
 
-BOT_VERSION = "2.0"
+BOT_VERSION = "3.0"
 
 import base64
 from collections import Counter, deque
@@ -94,6 +94,7 @@ BOT_COMMANDS = [
     {"command": "cinema", "description": "Projector Cinema (:8096) remote buttons & Cinema Mode"},
     {"command": "slide", "description": "Switch wall slide (1-7, name, next, play, pause)"},
     {"command": "theme", "description": "Set wall theme (auto/day/evening/night/oled)"},
+    {"command": "celebrate", "description": "Event theme & fireworks (auto/newyear/christmas/diwali/off)"},
     {"command": "banner", "description": "Show banner on wall display (/banner clear)"},
     {"command": "brightness", "description": "Set wall brightness (20-100)"},
     {"command": "timer", "description": "Wall countdown timer (/timer 10 or cancel)"},
@@ -1152,6 +1153,7 @@ def cmd_help(_cfg):
         "/play / /pause - Explicitly Play or Pause wall slide rotation\n"
         "/slide <1-7|name|next|prev|play|pause> - Switch or control slides\n"
         "/theme <auto|day|evening|night|oled> - Change display theme\n"
+        "/celebrate <auto|newyear|christmas|diwali|pongal|tricolor|birthday|off> - Festival theme & fireworks\n"
         "/banner <text|clear> - Show banner (!prefix = urgent red)\n"
         "/brightness <20-100> - Adjust wall screen brightness\n"
         "/timer <mins|cancel> - Start/cancel wall countdown timer\n"
@@ -1340,6 +1342,15 @@ def cmd_theme(cfg, arg):
     return f"Dashboard error: {err}" if err else res.get("status", f"Theme set to {th}")
 
 
+def cmd_celebrate(cfg, arg):
+    mode = (arg or "").strip().lower()
+    valid = ("auto", "newyear", "christmas", "diwali", "pongal", "tricolor", "eid", "birthday", "festival", "off")
+    if mode not in valid:
+        return "Usage: /celebrate <auto | newyear | christmas | diwali | pongal | tricolor | eid | birthday | off>"
+    res, err = dash_api(cfg, "/api/celebration", method="POST", payload={"mode": mode})
+    return f"Dashboard error: {err}" if err else res.get("status", f"Celebration set to {mode}")
+
+
 def cmd_banner(cfg, arg):
     txt = (arg or "").strip()
     if not txt:
@@ -1437,6 +1448,11 @@ def build_dash_keyboard():
                 {"text": "🎬 Cinema ▶", "callback_data": "cin:play"},
                 {"text": "🎬 Cinema ⏸", "callback_data": "cin:pause"},
                 {"text": "🎬 Cinema Panel", "callback_data": "cin:panel"},
+            ],
+            [
+                {"text": "🎆 2027 Fireworks", "callback_data": "cel:newyear"},
+                {"text": "🎄 Christmas", "callback_data": "cel:christmas"},
+                {"text": "✨ Auto Event", "callback_data": "cel:auto"},
             ],
             [
                 {"text": "Sec ON", "callback_data": "sec:on"},
@@ -3035,6 +3051,8 @@ def handle_message(cfg, token, owner_chat_id, msg):
         reply = cmd_slide(cfg, rest)
     elif head == "/theme":
         reply = cmd_theme(cfg, rest)
+    elif head == "/celebrate":
+        reply = cmd_celebrate(cfg, rest)
     elif head == "/banner":
         reply = cmd_banner(cfg, rest)
     elif head == "/brightness":
@@ -3109,6 +3127,8 @@ def handle_callback_query(cfg, token, owner_chat_id, cbq):
         toast = cmd_night(cfg, "toggle")
     elif data == "dash:refresh":
         toast = "Dashboard refreshed"
+    elif data.startswith("cel:"):
+        toast = cmd_celebrate(cfg, data[4:])
     elif data == "sec:on":
         _, toast = SECURITY_MONITOR.arm(cfg, token, owner_chat_id)
     elif data == "sec:off":

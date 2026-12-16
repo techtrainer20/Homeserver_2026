@@ -11,7 +11,7 @@ Turn an old **1 GB RAM / 32-bit laptop** (like a Lenovo IdeaPad S10e running Deb
 
 ---
 
-## Live Wall Dashboard Screenshots (`1024x576` — `v2.0`)
+## Live Wall Dashboard Screenshots (`1024x576` — `v3.0`)
 
 | Main Dashboard (Clock, Weather, Events & Online Photos) | System Health Slide (Health Score, Bandwidth, Services & Security) |
 | :---: | :---: |
@@ -25,7 +25,15 @@ Turn an old **1 GB RAM / 32-bit laptop** (like a Lenovo IdeaPad S10e running Deb
 | :---: |
 | ![Server Photos Slide](docs/screenshots/server-photos.png) |
 
-### What's New in `homeserver_2026` v2.0 — Compact Projector Cinema, Live Phone Remote & Interactive Telegram Controls
+### What's New in `homeserver_2026` v3.0 — Automatic Event & Festival Celebration Engine (2027 Fireworks!)
+- **Auto Event-Triggered Themes & Live Canvas Animations:** Automatically switches the entire wall dashboard palette and renders lightweight (~12 FPS, 0% idle CPU on normal days) Tkinter Canvas animations whenever a holiday or custom event in `~/dashboard_events.json` arrives:
+  - **🎆 New Year 2027 (`Dec 31` live countdown & `Jan 1–2`):** Midnight Royal Gold theme + exploding multi-color **Fireworks** + live `COUNTDOWN TO 2027: HHh MMm SSs` banner!
+  - **🎄 Christmas (`Dec 24–25`):** Evergreen & Crimson Gold theme + gentle drifting **Snowflakes**.
+  - **🪔 Diwali / Deepavali / Karthigai Deepam:** Royal Maroon & Diya Gold theme + floating golden sparks & warm fireworks.
+  - **🌾 Pongal (`Jan 14–17`) / 🇮🇳 Republic & Independence Day (`Jan 26` / `Aug 15`) / 🌙 Eid / 🎂 Birthdays & Anniversaries:** Custom color palettes + confetti, tricolor ribbons, or twinkling starlight!
+- **Instant Preview Anytime:** Press **`[E]`** on the wall display, tap the **Event & Festival Theme** card in the `:8765` Phone Remote (`POST /api/celebration`), or use Telegram **`/celebrate newyear`** (or the **`🎆 2027 Fireworks`** button in `/menu`)!
+
+### Earlier Release Highlights (`v2.0` / `v1.9` / `v1.5`)
 - **Compact 1-Screen Projector Cinema UI (`:8096`, [cinema/vickyhome-cinema.py](cinema/vickyhome-cinema.py)):** Defaults to a clean **Movies** tab (personal phone clips like `Oppo find x9` / `iPhone_Photos` are neatly separated into a **Personal Clips** tab so your movie wall never gets bloated or hard to scroll!), tighter 2:3 vertical poster cards, full spatial D-pad/projector remote navigation across Top Bar ↔ Tabs ↔ Poster Grid ↔ Preview Modal, and a 1-screen **Movie Info Spotlight Modal** (Poster, Cast, Resume %, Favorite, Play/Start Over, VLC/MX Player).
 - **Live Phone-as-Projector Remote (`http://<server-ip>:8096/remote`):** Turn your phone into a wireless touchpad/remote for your projector — **explicit ▶ Play & ⏸ Pause**, `-30s/-15s/+15s/+1m` seek, Volume/Mute, **WebAudio Dialogue Boost (100% / 150% / 200%)** for quiet projector speakers, **Dark/Bright/Vivid Picture Presets**, **Sleep Timer (30m / 60m / 90m)**, **⭐ Favorites**, **🎲 Surprise Me** movie picker, and one-tap movie launching from your phone straight onto the projector!
 - **Interactive Tap-Button Telegram Remote (`/menu`, `/dash`, `/cinema`):** Added Telegram inline button panels (`callback_query` with strict owner-only guard) + explicit **`/play`**, **`/pause`**, **`/slide play`**, **`/slide pause`** (backed by deterministic `POST /api/rotate/set` on `:8765`), plus full Telegram Projector Cinema controls (`/cinema play|pause|stop|back|fwd|boost|sleep 30|surprise|on|off`).
@@ -179,6 +187,7 @@ Runs as unprivileged user `vickybot` inside a strict `systemd` sandbox (`Protect
 | `/health` | Unified `0–100` server health score & active warnings |
 | `/slide <1-7\|name\|next\|play\|pause>` | Switch wall display slides or control auto-rotation remotely |
 | `/theme <auto\|day\|evening\|night\|oled>` | Switch wall display theme remotely |
+| `/celebrate <auto\|newyear\|christmas\|diwali\|pongal\|tricolor\|birthday\|off>` | Trigger/preview festival themes & **2027 Fireworks** on wall display |
 | `/banner <text\|clear>` | Show a banner on the wall display (`!text` = urgent red, `?text` = amber) |
 | `/brightness <20-100>` / `/timer <mins>` / `/night <on\|off>` | Adjust brightness, countdown timer, or minimal Night Clock screen |
 | `/cinema [play\|pause\|stop\|back\|fwd\|boost\|sleep 30\|surprise\|on\|off]` | Interactive Projector Cinema (`:8096`) remote buttons & Cinema Mode |
@@ -209,7 +218,7 @@ Runs as unprivileged user `vickybot` inside a strict `systemd` sandbox (`Protect
   ```
 - **Run Automated Test Suite (zero external dependencies):**
   ```bash
-  python3 tests/test_v20.py
+  python3 tests/test_v30.py
   ```
 
 ---
@@ -257,7 +266,7 @@ homeserver_2026/
 │   ├── 99-auto-usb-mount.rules            # Safe USB partition auto-mount rule
 │   └── 99-usb-webcam-power.rules          # Disables broken UVC USB webcam autosuspend
 ├── tests/
-│   └── test_v20.py                        # Automated unit, BMP, HTTP, Cinema v2.0 & Telegram E2E test suite
+│   └── test_v30.py                        # Automated unit, BMP, HTTP, Cinema, Celebration & Telegram E2E suite
 └── docs/screenshots/                      # Privacy-blurred live dashboard screenshots
 ```
 
