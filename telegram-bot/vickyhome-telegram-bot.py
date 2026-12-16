@@ -22,13 +22,31 @@ import urllib.parse
 import urllib.request
 import uuid
 
-try:
-    import cv2
-    import numpy as np
-    cv2.setNumThreads(2)
-except Exception:
-    cv2 = None
-    np = None
+# Lazy-load OpenCV & NumPy only when security motion monitoring is actually armed
+# (saves ~60 MB of permanent RSS RAM on a 1 GB Atom server during normal operation).
+cv2 = None
+np = None
+_CV2_LOAD_ATTEMPTED = False
+
+
+def _ensure_cv2():
+    global cv2, np, _CV2_LOAD_ATTEMPTED
+    if cv2 is not None and np is not None:
+        return True
+    if _CV2_LOAD_ATTEMPTED:
+        return False
+    _CV2_LOAD_ATTEMPTED = True
+    try:
+        import cv2 as _cv2
+        import numpy as _np
+        _cv2.setNumThreads(2)
+        cv2 = _cv2
+        np = _np
+        return True
+    except Exception:
+        cv2 = None
+        np = None
+        return False
 
 # Prefer IPv4 for outbound HTTPS because tailscale0 advertises an IPv6 address while ISP IPv6 is unreachable.
 _ORIG_GETADDRINFO = socket.getaddrinfo
@@ -757,7 +775,7 @@ class SecurityMonitor:
             print(f"[security telegram error] {e}", file=sys.stderr, flush=True)
 
     def arm(self, cfg, token, chat_id):
-        if cv2 is None or np is None:
+        if not _ensure_cv2():
             return False, "OpenCV (cv2) is not available on this server."
         pref = cfg.get("SECURITY_DEVICE", DEFAULT_SECURITY_DEVICE)
         resolved, _ = resolve_v4l_device(pref, "/dev/video0")
