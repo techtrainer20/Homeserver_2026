@@ -11,7 +11,7 @@ Brings every home server feature into ONE clean mobile + desktop web app:
 - Tools: Tailscale/LAN links, Safe cache/log cleanup, Poster refresh, System summary
 """
 
-HUB_VERSION = "4.0"
+HUB_VERSION = "4.1"
 
 import base64
 import datetime
@@ -112,6 +112,18 @@ def sanitize_domain(raw):
     if not s or len(s) > 253 or "." not in s:
         return ""
     if not re.match(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$", s):
+        return ""
+    return s
+
+
+def sanitize_mac(raw):
+    s = (raw or "").strip().upper()
+    return s if re.match(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$", s) else ""
+
+
+def sanitize_ssid(raw):
+    s = (raw or "").strip()
+    if not s or len(s) > 64 or any(ord(c) < 32 for c in s):
         return ""
     return s
 
@@ -478,6 +490,190 @@ class HubBackend:
             return (res is not None), (res.get("status", "Posters refreshed") if res else f"Cinema error: {err}")
         return False, "Unknown maintenance task"
 
+    # ---------- Wi-Fi Control (nmcli, never touches wired enp2s0) ----------
+    def _find_wifi_dev(self):
+        rc, out, _ = run_cmd(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev"], timeout=5)
+        if rc == 0 and out:
+            for line in out.splitlines():
+                parts = line.split(":")
+                if len(parts) >= 4 and parts[1] == "wifi":
+                    return parts[0], parts[2], ":".join(parts[3:])
+        return "", "", ""
+
+    def wifi_status(self):
+        dev, state, conn = self._find_wifi_dev()
+        _, rad, _ = run_cmd(["nmcli", "radio", "wifi"], timeout=4)
+        radio_on = (rad.strip().lower() == "enabled")
+        wifi_ip = ""
+        if dev:
+            rc_ip, out_ip, _ = run_cmd(["ip", "-4", "-o", "addr", "show", "dev", dev], timeout=4)
+            if rc_ip == 0 and out_ip:
+                m = re.search(r"inet\s+([0-9.]+)", out_ip)
+                if m:
+                    wifi_ip = m.group(1)
+        saved = []
+        rc_s, out_s, _ = run_cmd(["nmcli", "-t", "-f", "NAME,TYPE", "con", "show"], timeout=5)
+        if rc_s == 0 and out_s:
+            for line in out_s.splitlines():
+                if ":802-11-wireless" in line:
+                    saved.append(line.rsplit(":", 1)[0])
+        return {
+            "available": bool(dev),
+            "device": dev,
+            "radio_on": radio_on,
+            "connected": (state == "connected" and bool(conn)),
+            "state": state or ("ready" if dev else "unavailable"),
+            "ssid": conn if state == "connected" else "",
+            "ip": wifi_ip,
+            "saved": saved[:15],
+        }
+
+    def wifi_scan(self):
+        st = self.wifi_status()
+        if not st["available"]:
+            return {"ok": False, "networks": [], "error": "No Wi-Fi interface detected yet"}
+        if not st["radio_on"]:
+            run_cmd(["nmcli", "radio", "wifi", "on"], timeout=5)
+        rc, out, err = run_cmd(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "yes"], timeout=16)
+        if rc != 0:
+            return {"ok": False, "networks": [], "error": err[:120] or "Scan failed"}
+        best = {}
+        for line in out.splitlines():
+            parts = line.split(":")
+            if len(parts) < 4:
+                continue
+            in_use = (parts[0].strip() == "*")
+            sec = parts[-1].strip()
+            sig_s = parts[-2].strip()
+            ssid = ":".join(parts[1:-2]).replace("\\:", ":").strip()
+            if not ssid:
+                continue
+            try:
+                sig = int(sig_s)
+            except ValueError:
+                sig = 0
+            prev = best.get(ssid)
+            if not prev or sig > prev["signal"] or in_use:
+                best[ssid] = {"ssid": ssid, "signal": sig, "security": sec or "Open", "in_use": in_use}
+        nets = sorted(best.values(), key=lambda x: (not x["in_use"], -x["signal"]))
+        return {"ok": True, "networks": nets[:25]}
+
+    def wifi_connect(self, ssid, password=""):
+        clean_ssid = sanitize_ssid(ssid)
+        if not clean_ssid:
+            return False, "Invalid Wi-Fi network name (SSID)"
+        pwd = str(password or "")
+        if len(pwd) > 128 or any(ord(c) < 32 for c in pwd):
+            return False, "Invalid password characters"
+        run_cmd(["rfkill", "unblock", "wifi"], timeout=4)
+        run_cmd(["nmcli", "radio", "wifi", "on"], timeout=5)
+        dev, _, _ = self._find_wifi_dev()
+        if not dev:
+            return False, "No Wi-Fi adapter found"
+        cmd = ["nmcli", "dev", "wifi", "connect", clean_ssid, "ifname", dev]
+        if pwd:
+            cmd.extend(["password", pwd])
+        rc, out, err = run_cmd(cmd, timeout=22)
+        if rc == 0:
+            run_cmd(["/sbin/iwconfig", dev, "power", "off"], timeout=4)
+            return True, f"Connected to Wi-Fi: {clean_ssid}"
+        return False, (err or out or "Wi-Fi connection failed")[:140]
+
+    def wifi_disconnect(self):
+        dev, _, _ = self._find_wifi_dev()
+        if not dev:
+            return False, "No Wi-Fi adapter found"
+        rc, out, err = run_cmd(["nmcli", "dev", "disconnect", dev], timeout=10)
+        return (rc == 0), (f"Disconnected {dev}" if rc == 0 else (err or out or "Disconnect failed")[:120])
+
+    def wifi_toggle(self, enabled):
+        if enabled:
+            run_cmd(["rfkill", "unblock", "wifi"], timeout=4)
+        rc, _, err = run_cmd(["nmcli", "radio", "wifi", "on" if enabled else "off"], timeout=8)
+        return (rc == 0), (f"Wi-Fi {'ON' if enabled else 'OFF'}" if rc == 0 else err[:100])
+
+    def wifi_forget(self, name):
+        clean = sanitize_ssid(name)
+        st = self.wifi_status()
+        if not clean or clean not in st.get("saved", []):
+            return False, "Saved Wi-Fi profile not found"
+        rc, _, err = run_cmd(["nmcli", "con", "delete", clean], timeout=8)
+        return (rc == 0), (f"Forgot Wi-Fi: {clean}" if rc == 0 else err[:100])
+
+    # ---------- Bluetooth Control (bluetoothctl + rfkill) ----------
+    def bt_status(self):
+        rc_sh, out_sh, _ = run_cmd(["bluetoothctl", "show"], timeout=5)
+        available = (rc_sh == 0 and "Controller " in out_sh)
+        powered = ("Powered: yes" in out_sh)
+        adapter_mac = ""
+        m = re.search(r"Controller\s+([0-9A-Fa-f:]{17})", out_sh)
+        if m:
+            adapter_mac = m.group(1).upper()
+
+        devices = []
+        if available:
+            rc_d, out_d, _ = run_cmd(["bluetoothctl", "devices"], timeout=5)
+            if rc_d == 0 and out_d:
+                for line in out_d.splitlines():
+                    dm = re.match(r"Device\s+([0-9A-Fa-f:]{17})\s+(.*)", line.strip())
+                    if not dm:
+                        continue
+                    mac = dm.group(1).upper()
+                    name = dm.group(2).strip() or mac
+                    _, info_out, _ = run_cmd(["bluetoothctl", "info", mac], timeout=3)
+                    devices.append({
+                        "mac": mac,
+                        "name": name,
+                        "paired": ("Paired: yes" in info_out),
+                        "connected": ("Connected: yes" in info_out),
+                        "trusted": ("Trusted: yes" in info_out),
+                    })
+                    if len(devices) >= 20:
+                        break
+        devices.sort(key=lambda x: (not x["connected"], not x["paired"], x["name"].lower()))
+        return {
+            "available": available,
+            "powered": powered,
+            "adapter_mac": adapter_mac,
+            "devices": devices,
+        }
+
+    def bt_toggle(self, enabled):
+        if enabled:
+            run_cmd(["rfkill", "unblock", "bluetooth"], timeout=4)
+            run_cmd(["systemctl", "start", "bluetooth.service"], timeout=6)
+            time.sleep(0.8)
+        rc, out, err = run_cmd(["bluetoothctl", "power", "on" if enabled else "off"], timeout=8)
+        ok = (rc == 0 and "succeeded" in (out + err).lower()) or rc == 0
+        return ok, (f"Bluetooth {'ON' if enabled else 'OFF'}" if ok else (err or out)[:100])
+
+    def bt_scan(self):
+        run_cmd(["rfkill", "unblock", "bluetooth"], timeout=4)
+        run_cmd(["bluetoothctl", "power", "on"], timeout=5)
+        run_cmd(["bluetoothctl", "--timeout", "7", "scan", "on"], timeout=12)
+        return self.bt_status()
+
+    def bt_action(self, mac, action):
+        clean_mac = sanitize_mac(mac)
+        act = str(action or "").strip().lower()
+        if not clean_mac:
+            return False, "Invalid Bluetooth MAC address"
+        if act not in ("connect", "disconnect", "remove"):
+            return False, "Invalid Bluetooth action"
+        if act == "connect":
+            run_cmd(["bluetoothctl", "trust", clean_mac], timeout=6)
+            _, info_out, _ = run_cmd(["bluetoothctl", "info", clean_mac], timeout=4)
+            if "Paired: yes" not in info_out:
+                run_cmd(["bluetoothctl", "pair", clean_mac], timeout=14)
+            rc, out, err = run_cmd(["bluetoothctl", "connect", clean_mac], timeout=14)
+            ok = (rc == 0 and "connection successful" in (out + err).lower()) or (rc == 0 and "failed" not in (out + err).lower())
+            return ok, (f"Connected {clean_mac}" if ok else (out or err or "Could not connect (put device in pairing mode)")[-130:])
+        if act == "disconnect":
+            rc, out, err = run_cmd(["bluetoothctl", "disconnect", clean_mac], timeout=10)
+            return (rc == 0), (f"Disconnected {clean_mac}" if rc == 0 else (err or out)[-120:])
+        rc, out, err = run_cmd(["bluetoothctl", "remove", clean_mac], timeout=10)
+        return (rc == 0), (f"Removed {clean_mac}" if rc == 0 else (err or out)[-120:])
+
     def get_overview(self):
         sys_m = self.get_system_metrics()
         dash = self.dash_status()
@@ -600,7 +796,7 @@ HUB_HTML = r"""<!DOCTYPE html>
     position: fixed; bottom: 0; left: 0; right: 0; z-index: 60;
     background: rgba(11, 17, 30, 0.96); backdrop-filter: blur(12px);
     border-top: 1px solid var(--border);
-    display: grid; grid-template-columns: repeat(6, 1fr); padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
+    display: grid; grid-template-columns: repeat(7, 1fr); padding: 6px 2px calc(6px + env(safe-area-inset-bottom));
   }
   .nav-tab {
     background: none; border: none; color: var(--muted); cursor: pointer;
@@ -763,6 +959,7 @@ HUB_HTML = r"""<!DOCTYPE html>
     <button class="nav-tab active" data-tab="home" onclick="switchTab('home')"><span class="ic">&#127968;</span><span>Home</span></button>
     <button class="nav-tab" data-tab="wall" onclick="switchTab('wall')"><span class="ic">&#128421;</span><span>Wall</span></button>
     <button class="nav-tab" data-tab="cinema" onclick="switchTab('cinema')"><span class="ic">&#127916;</span><span>Cinema</span></button>
+    <button class="nav-tab" data-tab="connect" onclick="switchTab('connect')"><span class="ic">&#128225;</span><span>Wi-Fi/BT</span></button>
     <button class="nav-tab" data-tab="adguard" onclick="switchTab('adguard')"><span class="ic">&#128737;</span><span>AdGuard</span></button>
     <button class="nav-tab" data-tab="health" onclick="switchTab('health')"><span class="ic">&#129658;</span><span>AI Guard</span></button>
     <button class="nav-tab" data-tab="tools" onclick="switchTab('tools')"><span class="ic">&#9881;</span><span>Tools</span></button>
@@ -806,6 +1003,7 @@ HUB_HTML = r"""<!DOCTYPE html>
           <a class="app-tile" id="appAdg" target="_blank"><span class="ic">&#128737;</span><span class="nm">AdGuard Home</span><span class="ds">Strict DNS Blocker (:8081)</span></a>
           <a class="app-tile" id="appWall" target="_blank"><span class="ic">&#128421;</span><span class="nm">Wall Remote</span><span class="ds">Notes &amp; Upload (:8765)</span></a>
           <a class="app-tile" id="appCockpit" target="_blank"><span class="ic">&#9881;</span><span class="nm">Cockpit Linux</span><span class="ds">Full Admin (:9090)</span></a>
+          <a class="app-tile" href="#connect" onclick="event.preventDefault();switchTab('connect');"><span class="ic">&#128225;</span><span class="nm">Wi-Fi &amp; Bluetooth</span><span class="ds">1-Tap Wireless Connect</span></a>
           <a class="app-tile" href="#health" onclick="event.preventDefault();switchTab('health');"><span class="ic">&#129658;</span><span class="nm">AI Auto-Healer</span><span class="ds">Gemini &amp; Groq Guard</span></a>
         </div>
       </div>
@@ -935,6 +1133,50 @@ HUB_HTML = r"""<!DOCTYPE html>
       </div>
     </section>
 
+    <!-- ==================== 3B. WI-FI & BLUETOOTH CONNECT TAB ==================== -->
+    <section id="tab-connect" class="tab-pane">
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title">Wi-Fi Manager (Wired Ethernet Stays Safe)</div>
+          <span class="badge ok" id="wifiBadge">Checking...</span>
+        </div>
+        <div style="font-size:0.84rem;color:var(--muted);margin-bottom:10px;" id="wifiMeta">Detecting wireless card...</div>
+        <div class="btn-grid-4" style="margin-bottom:10px;">
+          <button class="btn btn-cyan" id="btnWifiScan" onclick="scanWifi()">Scan Wi-Fi</button>
+          <button class="btn btn-green" onclick="toggleWifi(true)">Wi-Fi ON</button>
+          <button class="btn" onclick="toggleWifi(false)">Wi-Fi OFF</button>
+          <button class="btn btn-amber" onclick="disconnectWifi()">Disconnect</button>
+        </div>
+
+        <div id="wifiConnectBox" style="display:none;background:#080D18;border:1px solid var(--cyan);border-radius:12px;padding:11px;margin-bottom:10px;">
+          <div style="font-size:0.86rem;font-weight:800;color:var(--cyan);margin-bottom:8px;" id="wifiTargetLbl">Connect to Wi-Fi</div>
+          <div class="in-row">
+            <input type="text" id="wifiSsidIn" placeholder="Network Name (SSID)" />
+            <input type="password" id="wifiPassIn" placeholder="Wi-Fi Password (blank if open/saved)" style="flex:1;min-width:150px;background:#0D1424;border:1px solid var(--border);color:var(--text);border-radius:10px;padding:10px 12px;font-size:0.88rem;" />
+            <button class="btn btn-green" onclick="submitWifiConnect()">Connect</button>
+            <button class="btn" onclick="document.getElementById('wifiConnectBox').style.display='none'">Cancel</button>
+          </div>
+        </div>
+
+        <div class="q-list" id="wifiNetList"><div style="font-size:0.82rem;color:var(--muted);">Tap "Scan Wi-Fi" to see nearby wireless networks.</div></div>
+        <div style="margin-top:10px;" id="wifiSavedBox"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title">Bluetooth Manager</div>
+          <span class="badge ok" id="btBadge">Checking...</span>
+        </div>
+        <div style="font-size:0.84rem;color:var(--muted);margin-bottom:10px;" id="btMeta">Detecting Bluetooth adapter...</div>
+        <div class="btn-grid-3" style="margin-bottom:10px;">
+          <button class="btn btn-cyan" id="btnBtScan" onclick="scanBt()">Scan Devices (7s)</button>
+          <button class="btn btn-green" onclick="toggleBt(true)">Bluetooth ON</button>
+          <button class="btn" onclick="toggleBt(false)">Bluetooth OFF</button>
+        </div>
+        <div class="q-list" id="btDevList"><div style="font-size:0.82rem;color:var(--muted);">Tap "Scan Devices (7s)" while your Bluetooth device is in pairing mode.</div></div>
+      </div>
+    </section>
+
     <!-- ==================== 4. ADGUARD TAB ==================== -->
     <section id="tab-adguard" class="tab-pane">
       <div class="card">
@@ -1061,6 +1303,152 @@ HUB_HTML = r"""<!DOCTYPE html>
     const pane = document.getElementById("tab-" + name);
     if (pane) pane.classList.add("active");
     if (name === "cinema" && !allMovies.length) loadMovies();
+    if (name === "connect") { loadWifiStatus(); loadBtStatus(); }
+  }
+
+  // ---------- Wi-Fi & Bluetooth UI Helpers ----------
+  async function loadWifiStatus() {
+    try {
+      const r = await fetch("/api/wifi/status");
+      const w = await r.json();
+      const b = document.getElementById("wifiBadge");
+      if (!w.available) {
+        b.textContent = "No Wi-Fi Card"; b.className = "badge red";
+        document.getElementById("wifiMeta").textContent = "No wl*/wlan* interface found yet.";
+      } else if (w.connected) {
+        b.textContent = "Connected"; b.className = "badge ok";
+        document.getElementById("wifiMeta").textContent = "SSID: " + w.ssid + " • Device: " + w.device + (w.ip ? (" • IP: " + w.ip) : "");
+      } else {
+        b.textContent = w.radio_on ? "Ready" : "OFF"; b.className = "badge " + (w.radio_on ? "amber" : "");
+        document.getElementById("wifiMeta").textContent = "Device: " + w.device + " (" + w.state + ") • Wired Ethernet remains active";
+      }
+      const saved = w.saved || [];
+      document.getElementById("wifiSavedBox").innerHTML = saved.length
+        ? ('<div style="font-size:0.76rem;color:var(--muted);margin-bottom:5px;font-weight:700;">SAVED WI-FI NETWORKS</div><div class="btn-row">' +
+          saved.map(s => '<button class="mini-btn" onclick="quickConnectWifi(' + JSON.stringify(s) + ')">&#128246; ' + esc(s) + '</button>' +
+            '<button class="mini-btn" style="color:#FCA5A5;" onclick="forgetWifi(' + JSON.stringify(s) + ')">&times;</button>').join("") + '</div>')
+        : "";
+    } catch (e) {}
+  }
+
+  async function scanWifi() {
+    const btn = document.getElementById("btnWifiScan");
+    btn.textContent = "Scanning...";
+    try {
+      const res = await apiPost("/api/wifi/scan", {});
+      if (!res.ok) { showToast(res.error || "Wi-Fi scan failed"); return; }
+      const nets = res.networks || [];
+      document.getElementById("wifiNetList").innerHTML = nets.map(n =>
+        '<div class="q-item"><div class="q-dom ' + (n.in_use ? "" : "alw") + '">' +
+        (n.in_use ? "&#9989; " : "&#128246; ") + '<b>' + esc(n.ssid) + '</b> <span style="color:var(--muted);font-size:0.74rem;">(' + n.signal + '% • ' + esc(n.security) + ')</span></div>' +
+        (n.in_use
+          ? '<span class="badge ok">Connected</span>'
+          : '<button class="btn btn-cyan" style="padding:5px 10px;font-size:0.78rem;" onclick="openWifiPrompt(' + JSON.stringify(n.ssid) + ',' + JSON.stringify(n.security) + ')">Connect</button>') +
+        '</div>'
+      ).join("") || '<div style="font-size:0.82rem;color:var(--muted);">No Wi-Fi networks found.</div>';
+      loadWifiStatus();
+      showToast("Found " + nets.length + " Wi-Fi networks");
+    } catch (e) { showToast("Scan error"); }
+    finally { btn.textContent = "Scan Wi-Fi"; }
+  }
+
+  function openWifiPrompt(ssid, sec) {
+    document.getElementById("wifiTargetLbl").textContent = "Connect to: " + ssid + " (" + sec + ")";
+    document.getElementById("wifiSsidIn").value = ssid;
+    document.getElementById("wifiPassIn").value = "";
+    document.getElementById("wifiConnectBox").style.display = "block";
+    document.getElementById("wifiPassIn").focus();
+  }
+
+  async function quickConnectWifi(ssid) {
+    showToast("Connecting to " + ssid + "...");
+    const res = await apiPost("/api/wifi/connect", { ssid: ssid, password: "" });
+    showToast(res.status || res.error || "Done");
+    loadWifiStatus();
+  }
+
+  async function submitWifiConnect() {
+    const ssid = (document.getElementById("wifiSsidIn").value || "").trim();
+    const pwd = document.getElementById("wifiPassIn").value || "";
+    if (!ssid) { showToast("Enter SSID"); return; }
+    showToast("Connecting to " + ssid + "...");
+    const res = await apiPost("/api/wifi/connect", { ssid: ssid, password: pwd });
+    showToast(res.status || res.error || "Done");
+    if (res.ok) document.getElementById("wifiConnectBox").style.display = "none";
+    loadWifiStatus();
+  }
+
+  async function disconnectWifi() {
+    const res = await apiPost("/api/wifi/disconnect", {});
+    showToast(res.status || res.error || "Disconnected");
+    loadWifiStatus();
+  }
+
+  async function toggleWifi(on) {
+    const res = await apiPost("/api/wifi/toggle", { enabled: on });
+    showToast(res.status || res.error || "Updated");
+    setTimeout(loadWifiStatus, 700);
+  }
+
+  async function forgetWifi(name) {
+    if (!confirm("Forget saved Wi-Fi '" + name + "'?")) return;
+    const res = await apiPost("/api/wifi/forget", { name: name });
+    showToast(res.status || res.error || "Done");
+    loadWifiStatus();
+  }
+
+  function renderBtList(bt) {
+    const b = document.getElementById("btBadge");
+    if (!bt.available) {
+      b.textContent = "Unavailable"; b.className = "badge red";
+      document.getElementById("btMeta").textContent = "No Bluetooth adapter found.";
+    } else {
+      b.textContent = bt.powered ? "Powered ON" : "Powered OFF";
+      b.className = "badge " + (bt.powered ? "ok" : "amber");
+      document.getElementById("btMeta").textContent = "Adapter: " + (bt.adapter_mac || "hci0") + " • " + (bt.devices || []).length + " device(s)";
+    }
+    const devs = bt.devices || [];
+    document.getElementById("btDevList").innerHTML = devs.map(d =>
+      '<div class="q-item"><div class="q-dom alw"><b>' + esc(d.name) + '</b> <span style="color:var(--muted);font-size:0.72rem;">' + esc(d.mac) +
+      (d.connected ? ' • <span style="color:#86EFAC;">Connected</span>' : (d.paired ? ' • Paired' : '')) + '</span></div>' +
+      '<div style="display:flex;gap:5px;">' +
+      (d.connected
+        ? '<button class="mini-btn" onclick="btAct(' + JSON.stringify(d.mac) + ',\'disconnect\')">Disconnect</button>'
+        : '<button class="btn btn-green" style="padding:5px 10px;font-size:0.76rem;" onclick="btAct(' + JSON.stringify(d.mac) + ',\'connect\')">Connect</button>') +
+      '<button class="mini-btn" style="color:#FCA5A5;" onclick="btAct(' + JSON.stringify(d.mac) + ',\'remove\')">Forget</button></div></div>'
+    ).join("") || '<div style="font-size:0.82rem;color:var(--muted);">No Bluetooth devices discovered yet. Put your device in pairing mode & tap Scan.</div>';
+  }
+
+  async function loadBtStatus() {
+    try {
+      const r = await fetch("/api/bt/status");
+      renderBtList(await r.json());
+    } catch (e) {}
+  }
+
+  async function scanBt() {
+    const btn = document.getElementById("btnBtScan");
+    btn.textContent = "Scanning (7s)...";
+    showToast("Scanning nearby Bluetooth devices for 7 seconds...");
+    try {
+      const bt = await apiPost("/api/bt/scan", {});
+      renderBtList(bt);
+      showToast("Found " + (bt.devices || []).length + " Bluetooth devices");
+    } catch (e) { showToast("Bluetooth scan failed"); }
+    finally { btn.textContent = "Scan Devices (7s)"; }
+  }
+
+  async function toggleBt(on) {
+    const res = await apiPost("/api/bt/toggle", { enabled: on });
+    showToast(res.status || res.error || "Updated");
+    setTimeout(loadBtStatus, 800);
+  }
+
+  async function btAct(mac, action) {
+    showToast(action.toUpperCase() + " " + mac + "...");
+    const res = await apiPost("/api/bt/action", { mac: mac, action: action });
+    showToast(res.status || res.error || "Done");
+    setTimeout(loadBtStatus, 900);
   }
 
   async function apiPost(path, body) {
@@ -1319,6 +1707,12 @@ def make_hub_handler(backend):
             if path == "/api/cinema/library":
                 self._send_json(backend.cinema_library())
                 return
+            if path == "/api/wifi/status":
+                self._send_json(backend.wifi_status())
+                return
+            if path == "/api/bt/status":
+                self._send_json(backend.bt_status())
+                return
             self._send_json({"error": "Not found"}, status=404)
 
         def do_POST(self):
@@ -1359,6 +1753,36 @@ def make_hub_handler(backend):
                 return
             if path == "/api/maintenance":
                 ok, msg = backend.run_safe_maintenance(data.get("task", ""))
+                self._send_json({"ok": ok, "status": msg}, status=200 if ok else 400)
+                return
+            if path == "/api/wifi/scan":
+                self._send_json(backend.wifi_scan())
+                return
+            if path == "/api/wifi/connect":
+                ok, msg = backend.wifi_connect(data.get("ssid", ""), data.get("password", ""))
+                self._send_json({"ok": ok, "status": msg}, status=200 if ok else 400)
+                return
+            if path == "/api/wifi/disconnect":
+                ok, msg = backend.wifi_disconnect()
+                self._send_json({"ok": ok, "status": msg}, status=200 if ok else 400)
+                return
+            if path == "/api/wifi/toggle":
+                ok, msg = backend.wifi_toggle(bool(data.get("enabled", True)))
+                self._send_json({"ok": ok, "status": msg}, status=200 if ok else 400)
+                return
+            if path == "/api/wifi/forget":
+                ok, msg = backend.wifi_forget(data.get("name", ""))
+                self._send_json({"ok": ok, "status": msg}, status=200 if ok else 400)
+                return
+            if path == "/api/bt/toggle":
+                ok, msg = backend.bt_toggle(bool(data.get("enabled", True)))
+                self._send_json({"ok": ok, "status": msg}, status=200 if ok else 400)
+                return
+            if path == "/api/bt/scan":
+                self._send_json(backend.bt_scan())
+                return
+            if path == "/api/bt/action":
+                ok, msg = backend.bt_action(data.get("mac", ""), data.get("action", ""))
                 self._send_json({"ok": ok, "status": msg}, status=200 if ok else 400)
                 return
             self._send_json({"error": "Not found"}, status=404)

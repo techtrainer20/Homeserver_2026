@@ -617,15 +617,19 @@ class TestFullStackV19(unittest.TestCase):
 
     def test_vickyhome_hub_pwa_e2e_and_security(self):
         hub = _load_module("hub_test", REPO_ROOT / "hub" / "vickyhome-hub.py")
-        self.assertEqual(hub.HUB_VERSION, "4.0")
+        self.assertEqual(hub.HUB_VERSION, "4.1")
 
-        # 1. Security helpers: LAN/Tailscale IP guard & domain sanitizer
+        # 1. Security helpers: LAN/Tailscale IP guard, domain, MAC & SSID sanitizers
         self.assertTrue(hub.is_private_client_ip("127.0.0.1"))
         self.assertTrue(hub.is_private_client_ip("192.168.1.47"))
         self.assertTrue(hub.is_private_client_ip("100.78.162.68"))
         self.assertFalse(hub.is_private_client_ip("8.8.8.8"))
         self.assertEqual(hub.sanitize_domain("https://SpamRedir.XYZ/go?x=1"), "spamredir.xyz")
         self.assertEqual(hub.sanitize_domain("bad domain; rm -rf /"), "")
+        self.assertEqual(hub.sanitize_mac("00:24:2c:d8:6c:a1"), "00:24:2C:D8:6C:A1")
+        self.assertEqual(hub.sanitize_mac("00:24;rm -rf /"), "")
+        self.assertEqual(hub.sanitize_ssid("MyHomeWiFi 5G"), "MyHomeWiFi 5G")
+        self.assertEqual(hub.sanitize_ssid("bad\nssid"), "")
 
         # 2. Spin up real VickyHome Hub HTTP server bridged to live test Dashboard & Cinema
         td = Path(tempfile.mkdtemp(prefix="hub_cfg_"))
@@ -652,7 +656,7 @@ class TestFullStackV19(unittest.TestCase):
             c_h, _, b_h = self._req("/", base=hub_url, token=None)
             self.assertEqual(c_h, 200)
             txt = b_h.decode("utf-8")
-            for marker in ("VickyHome Hub", "2027 Fireworks", "4K Clarity", "Free AI Audit", "Block Forever"):
+            for marker in ("VickyHome Hub", "2027 Fireworks", "4K Clarity", "Free AI Audit", "Block Forever", "Wi-Fi Manager", "Bluetooth Manager"):
                 self.assertIn(marker, txt)
 
             c_m, _, b_m = self._req("/manifest.json", base=hub_url, token=None)
@@ -665,7 +669,7 @@ class TestFullStackV19(unittest.TestCase):
 
             c_hl, _, b_hl = self._req("/api/health", base=hub_url, token=None)
             self.assertEqual(c_hl, 200)
-            self.assertEqual(json.loads(b_hl.decode("utf-8"))["version"], "4.0")
+            self.assertEqual(json.loads(b_hl.decode("utf-8"))["version"], "4.1")
 
             # Bridged Wall Dashboard action & strict endpoint allowlist
             c_d, _, b_d = self._req("/api/dash/action", method="POST", body={"endpoint": "celebration", "payload": {"mode": "newyear"}}, base=hub_url, token=None)
@@ -689,6 +693,17 @@ class TestFullStackV19(unittest.TestCase):
             self.assertEqual(ctx_r.exception.code, 403)
             self.assertIn("Blocked", json.loads(ctx_r.exception.read().decode("utf-8"))["status"])
             ctx_r.exception.close()
+
+            # Strict Wi-Fi & Bluetooth input validation rejects malformed MAC/SSID
+            with self.assertRaises(urllib.error.HTTPError) as ctx_bt:
+                self._req("/api/bt/action", method="POST", body={"mac": "not-a-mac", "action": "connect"}, base=hub_url, token=None)
+            self.assertEqual(ctx_bt.exception.code, 400)
+            ctx_bt.exception.close()
+
+            with self.assertRaises(urllib.error.HTTPError) as ctx_wf:
+                self._req("/api/wifi/connect", method="POST", body={"ssid": ""}, base=hub_url, token=None)
+            self.assertEqual(ctx_wf.exception.code, 400)
+            ctx_wf.exception.close()
         finally:
             srv.shutdown()
             srv.server_close()
