@@ -615,6 +615,85 @@ class TestFullStackV19(unittest.TestCase):
         self.assertEqual(self.auth.classify_ip("192.168.1.50"), "Home LAN")
         self.assertEqual(self.auth.classify_ip("8.8.8.8"), "EXTERNAL INTERNET")
 
+    def test_vickyhome_hub_pwa_e2e_and_security(self):
+        hub = _load_module("hub_test", REPO_ROOT / "hub" / "vickyhome-hub.py")
+        self.assertEqual(hub.HUB_VERSION, "4.0")
+
+        # 1. Security helpers: LAN/Tailscale IP guard & domain sanitizer
+        self.assertTrue(hub.is_private_client_ip("127.0.0.1"))
+        self.assertTrue(hub.is_private_client_ip("192.168.1.47"))
+        self.assertTrue(hub.is_private_client_ip("100.78.162.68"))
+        self.assertFalse(hub.is_private_client_ip("8.8.8.8"))
+        self.assertEqual(hub.sanitize_domain("https://SpamRedir.XYZ/go?x=1"), "spamredir.xyz")
+        self.assertEqual(hub.sanitize_domain("bad domain; rm -rf /"), "")
+
+        # 2. Spin up real VickyHome Hub HTTP server bridged to live test Dashboard & Cinema
+        td = Path(tempfile.mkdtemp(prefix="hub_cfg_"))
+        dash_cfg_f = td / "dash.json"
+        dash_cfg_f.write_text(json.dumps({"phone_control": {"token": "TEST_SECRET_TOKEN_19"}}), encoding="utf-8")
+        backend = hub.HubBackend(
+            {
+                "HOST": "127.0.0.1",
+                "PORT": "0",
+                "DASH_URL": self.base_url,
+                "CINEMA_URL": self.cin_url,
+                "ADGUARD_URL": "http://127.0.0.1:9",
+                "LAN_ONLY": "1",
+            },
+            dash_conf_path=str(dash_cfg_f),
+        )
+        srv = hub._ThreadingHubServer(("127.0.0.1", 0), hub.make_hub_handler(backend))
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        hub_url = f"http://127.0.0.1:{port}"
+        try:
+            # PWA UI, manifest, SVG icon, health
+            c_h, _, b_h = self._req("/", base=hub_url, token=None)
+            self.assertEqual(c_h, 200)
+            txt = b_h.decode("utf-8")
+            for marker in ("VickyHome Hub", "2027 Fireworks", "4K Clarity", "Free AI Audit", "Block Forever"):
+                self.assertIn(marker, txt)
+
+            c_m, _, b_m = self._req("/manifest.json", base=hub_url, token=None)
+            self.assertEqual(c_m, 200)
+            self.assertEqual(json.loads(b_m.decode("utf-8"))["short_name"], "VickyHome")
+
+            c_i, _, b_i = self._req("/icon.svg", base=hub_url, token=None)
+            self.assertEqual(c_i, 200)
+            self.assertIn("<svg", b_i.decode("utf-8"))
+
+            c_hl, _, b_hl = self._req("/api/health", base=hub_url, token=None)
+            self.assertEqual(c_hl, 200)
+            self.assertEqual(json.loads(b_hl.decode("utf-8"))["version"], "4.0")
+
+            # Bridged Wall Dashboard action & strict endpoint allowlist
+            c_d, _, b_d = self._req("/api/dash/action", method="POST", body={"endpoint": "celebration", "payload": {"mode": "newyear"}}, base=hub_url, token=None)
+            self.assertEqual(c_d, 200)
+            self.assertIn("NEWYEAR", json.loads(b_d.decode("utf-8"))["status"])
+            self._req("/api/dash/action", method="POST", body={"endpoint": "celebration", "payload": {"mode": "auto"}}, base=hub_url, token=None)
+
+            with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                self._req("/api/dash/action", method="POST", body={"endpoint": "../etc/passwd"}, base=hub_url, token=None)
+            self.assertEqual(ctx_bad.exception.code, 502)
+            ctx_bad.exception.close()
+
+            # Bridged Cinema 4K Clarity command
+            c_c, _, b_c = self._req("/api/cinema/cmd", method="POST", body={"action": "pic_cycle"}, base=hub_url, token=None)
+            self.assertEqual(c_c, 200)
+            self.assertIn("4K Clarity", json.loads(b_c.decode("utf-8"))["status"])
+
+            # Strict service restart allowlist blocks ssh/wicd
+            with self.assertRaises(urllib.error.HTTPError) as ctx_r:
+                self._req("/api/service/restart", method="POST", body={"service": "ssh"}, base=hub_url, token=None)
+            self.assertEqual(ctx_r.exception.code, 403)
+            self.assertIn("Blocked", json.loads(ctx_r.exception.read().decode("utf-8"))["status"])
+            ctx_r.exception.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            shutil.rmtree(td, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

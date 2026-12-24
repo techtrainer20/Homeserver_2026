@@ -1,0 +1,15 @@
+[Unit]
+Description=VickyHome Hub v4.0 - Unified Home Server Control Center PWA
+After=network-online.target AdGuardHome.service vickyhome-cinema.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B -u /usr/local/bin/vickyhome-hub.py
+Restart=always
+RestartSec=3
+Nice=5
+MemoryMax=80M
+
+[Install]
+WantedBy=multi-user.target
