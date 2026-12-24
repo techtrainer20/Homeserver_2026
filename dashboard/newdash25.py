@@ -740,6 +740,79 @@ CORE_SERVICE_SPECS = [
 ]
 
 # ================= STATE HOLDER =================
+def detect_usb_and_ext_cam():
+    """Ultra-lightweight (<0.5ms, zero subprocess) /sys detector for USB storage & external USB webcams."""
+    usb_devs = []
+    mounted_devs = set()
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if parts and parts[0].startswith("/dev/"):
+                    mounted_devs.add(parts[0])
+    except Exception:
+        pass
+
+    try:
+        sys_blk = "/sys/block"
+        if os.path.isdir(sys_blk):
+            for dev in sorted(os.listdir(sys_blk)):
+                if not (dev.startswith("sd") or dev.startswith("mmcblk")):
+                    continue
+                dp = os.path.join(sys_blk, dev)
+                real = os.path.realpath(dp)
+                if "/usb" not in real:
+                    continue
+                size_gb = 0
+                try:
+                    sectors = int(open(os.path.join(dp, "size")).read().strip())
+                    size_gb = int(round((sectors * 512.0) / (1000.0 ** 3)))
+                except Exception:
+                    pass
+                dev_prefix = f"/dev/{dev}"
+                is_mounted = any(m == dev_prefix or m.startswith(dev_prefix) for m in mounted_devs)
+                usb_devs.append({"dev": dev, "size_gb": size_gb, "mounted": is_mounted})
+    except Exception:
+        pass
+
+    ext_cams = []
+    seen_phys = set()
+    builtin_kw = ("lenovo", "easycamera", "integrated", "built-in", "bisoncam")
+    try:
+        v4l = "/sys/class/video4linux"
+        if os.path.isdir(v4l):
+            for v in sorted(os.listdir(v4l)):
+                vp = os.path.join(v4l, v)
+                phys = os.path.realpath(os.path.join(vp, "device"))
+                if phys in seen_phys:
+                    continue
+                seen_phys.add(phys)
+                name = ""
+                try:
+                    name = open(os.path.join(vp, "name"), "r", encoding="utf-8", errors="replace").read().strip()
+                except Exception:
+                    pass
+                if any(k in name.lower() for k in builtin_kw):
+                    continue
+                ext_cams.append(name.split(":")[0].strip() or "USB Cam")
+    except Exception:
+        pass
+
+    usb_label = ""
+    if usb_devs:
+        gb = usb_devs[0]["size_gb"]
+        usb_label = f"{gb}G" if gb > 0 else "USB"
+    return {
+        "usb_connected": len(usb_devs) > 0,
+        "usb_mounted": any(u["mounted"] for u in usb_devs),
+        "usb_count": len(usb_devs),
+        "usb_label": usb_label,
+        "ext_cam_connected": len(ext_cams) > 0,
+        "ext_cam_count": len(ext_cams),
+        "ext_cam_name": ext_cams[0] if ext_cams else "",
+    }
+
+
 class DashboardState:
     def __init__(self):
         self.lock = threading.RLock()
@@ -834,6 +907,7 @@ class DashboardState:
         self.celebration_mode = "auto"
         self.celebration_req = None
         self.active_celebration = None
+        self.peripherals = {"usb_connected": False, "usb_mounted": False, "usb_count": 0, "usb_label": "", "ext_cam_connected": False, "ext_cam_count": 0, "ext_cam_name": ""}
         self.brightness_level = 1.0
         self.space = {
             "live": None,
@@ -2819,6 +2893,7 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
                     "theme": CONFIG.get("theme", "auto"),
                     "celebration_mode": STATE.celebration_mode,
                     "active_celebration": STATE.active_celebration,
+                    "peripherals": dict(STATE.peripherals),
                     "time_format_24h": CONFIG.get("time_format_24h", False),
                     "brightness": STATE.brightness_level,
                     "timer_remaining": STATE.timer_seconds_remaining,
@@ -3936,6 +4011,13 @@ class DashboardApp:
             dl.bind("<Button-1>", lambda e, p=idx_dot: self._on_dot_click(p))
             self.page_dot_labels.append(dl)
 
+        self.hw_icons_frame = tk.Frame(self.header_frame, bg="#070C16")
+        self.hw_icons_frame.pack(side=tk.RIGHT, padx=(4, 2))
+        self.cv_usb_icon = tk.Canvas(self.hw_icons_frame, width=48, height=18, bg="#070C16", highlightthickness=0)
+        self.cv_cam_icon = tk.Canvas(self.hw_icons_frame, width=50, height=18, bg="#070C16", highlightthickness=0)
+        self._hw_last_check = 0.0
+        self._hw_last_sig = None
+
         self.lbl_header_status = tk.Label(
             self.header_frame, text="", font=("DejaVu Sans", 9),
             bg="#070C16", fg="#94A3B8"
@@ -4571,6 +4653,8 @@ class DashboardApp:
 
         self.header_frame.config(bg=hdr_bg)
         self.page_dots_frame.config(bg=hdr_bg)
+        self.hw_icons_frame.config(bg=hdr_bg)
+        self._update_peripheral_icons(hdr_bg)
         self.lbl_header_status.config(bg=hdr_bg, fg="#FFFFFF" if active_msg else "#94A3B8")
 
         page_names = ["Main", "Weather", "System", "Money", "Sky Dome", "Flight Radar", "Server Photos"]
@@ -6267,6 +6351,67 @@ class DashboardApp:
             c.tag_lower(bg_id, txt_id)
 
         self._cel_fx_after = self.root.after(85, self._tick_celebration_fx)
+
+    def _update_peripheral_icons(self, hdr_bg):
+        now_t = time.time()
+        if (now_t - self._hw_last_check) >= 5.0:
+            self._hw_last_check = now_t
+            info = detect_usb_and_ext_cam()
+            with STATE.lock:
+                STATE.peripherals = info
+        else:
+            with STATE.lock:
+                info = dict(STATE.peripherals)
+
+        sig = (
+            info.get("usb_connected"),
+            info.get("usb_mounted"),
+            info.get("ext_cam_connected"),
+            bool(getattr(STATE, "security_armed", False)),
+            hdr_bg,
+        )
+        if sig == self._hw_last_sig:
+            return
+        self._hw_last_sig = sig
+
+        if info.get("usb_connected"):
+            self.cv_usb_icon.config(bg=hdr_bg)
+            self.cv_usb_icon.delete("all")
+            mounted = info.get("usb_mounted")
+            pill_bg = "#064E3B" if mounted else "#0C4A6E"
+            pill_bd = "#34D399" if mounted else "#38BDF8"
+            fg_col = "#A7F3D0" if mounted else "#BAE6FD"
+            self.cv_usb_icon.create_rectangle(1, 1, 47, 17, fill=pill_bg, outline=pill_bd, width=1)
+            self.cv_usb_icon.create_line(5, 9, 16, 9, fill=fg_col, width=1.5)
+            self.cv_usb_icon.create_polygon(16, 9, 13, 7, 13, 11, fill=fg_col, outline="")
+            self.cv_usb_icon.create_line(8, 9, 11, 5, 13, 5, fill=fg_col, width=1)
+            self.cv_usb_icon.create_oval(12, 4, 14, 6, fill=fg_col, outline="")
+            self.cv_usb_icon.create_line(9, 9, 12, 13, 14, 13, fill=fg_col, width=1)
+            self.cv_usb_icon.create_rectangle(13, 12, 15, 14, fill=fg_col, outline="")
+            self.cv_usb_icon.create_text(32, 9, text="USB", fill=fg_col, font=("DejaVu Sans", 7, "bold"))
+            if not self.cv_usb_icon.winfo_ismapped():
+                self.cv_usb_icon.pack(side=tk.LEFT, padx=(0, 4))
+        else:
+            if self.cv_usb_icon.winfo_ismapped():
+                self.cv_usb_icon.pack_forget()
+
+        if info.get("ext_cam_connected"):
+            self.cv_cam_icon.config(bg=hdr_bg)
+            self.cv_cam_icon.delete("all")
+            armed = bool(getattr(STATE, "security_armed", False))
+            pill_bg = "#7F1D1D" if armed else "#064E3B"
+            pill_bd = "#F87171" if armed else "#4ADE80"
+            fg_col = "#FECACA" if armed else "#BBF7D0"
+            self.cv_cam_icon.create_rectangle(1, 1, 49, 17, fill=pill_bg, outline=pill_bd, width=1)
+            self.cv_cam_icon.create_rectangle(5, 6, 15, 13, fill="", outline=fg_col, width=1.3)
+            self.cv_cam_icon.create_polygon(15, 8, 18, 6, 18, 13, 15, 11, fill=fg_col, outline="")
+            self.cv_cam_icon.create_oval(8, 8, 12, 11, fill=fg_col, outline="")
+            self.cv_cam_icon.create_text(34, 9, text="CAM", fill=fg_col, font=("DejaVu Sans", 7, "bold"))
+            if not self.cv_cam_icon.winfo_ismapped():
+                self.cv_cam_icon.pack(side=tk.LEFT, padx=(0, 4))
+        else:
+            if self.cv_cam_icon.winfo_ismapped():
+                self.cv_cam_icon.pack_forget()
 
     def apply_theme(self, theme_name):
         self.current_theme_name = theme_name
