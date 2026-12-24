@@ -6276,12 +6276,12 @@ class DashboardApp:
             self._cel_particles = next_p
 
         elif effect == "snow":
-            if len(self._cel_particles) < 28:
+            if len(self._cel_particles) < 20:
                 self._cel_particles.append({
                     "x": float(random.randint(8, max(12, w - 8))),
                     "y": float(random.randint(-20, 10)),
                     "vx": random.uniform(-0.9, 0.9),
-                    "vy": random.uniform(1.8, 3.8),
+                    "vy": random.uniform(2.2, 4.4),
                     "r": random.choice((2, 3, 4)),
                     "col": random.choice(palette),
                 })
@@ -6350,7 +6350,7 @@ class DashboardApp:
             )
             c.tag_lower(bg_id, txt_id)
 
-        self._cel_fx_after = self.root.after(85, self._tick_celebration_fx)
+        self._cel_fx_after = self.root.after(130, self._tick_celebration_fx)
 
     def _update_peripheral_icons(self, hdr_bg):
         now_t = time.time()
