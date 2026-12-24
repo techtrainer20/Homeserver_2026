@@ -570,14 +570,38 @@ class HubBackend:
         dev, _, _ = self._find_wifi_dev()
         if not dev:
             return False, "No Wi-Fi adapter found"
-        cmd = ["nmcli", "dev", "wifi", "connect", clean_ssid, "ifname", dev]
+
+        # Rescan so nmcli 1.14 sees the BSSID cleanly
+        run_cmd(["nmcli", "dev", "wifi", "rescan", "ifname", dev], timeout=8)
+
+        # If a new password was provided, clear any broken old profile with same SSID
+        if pwd:
+            st = self.wifi_status()
+            if clean_ssid in (st.get("saved") or []):
+                run_cmd(["nmcli", "con", "delete", clean_ssid], timeout=6)
+
+        cmd = ["nmcli", "--wait", "20", "dev", "wifi", "connect", clean_ssid, "ifname", dev]
         if pwd:
             cmd.extend(["password", pwd])
-        rc, out, err = run_cmd(cmd, timeout=22)
+        rc, out, err = run_cmd(cmd, timeout=26)
+
+        # Fallback for nmcli 1.14 + Broadcom wl WPA1/WPA2 secrets quirk
+        if rc != 0 and pwd:
+            run_cmd(["nmcli", "con", "delete", clean_ssid], timeout=5)
+            rc_add, out_a, err_a = run_cmd([
+                "nmcli", "con", "add", "type", "wifi", "ifname", dev,
+                "con-name", clean_ssid, "ssid", clean_ssid,
+                "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", pwd,
+            ], timeout=10)
+            if rc_add == 0:
+                rc, out, err = run_cmd(["nmcli", "--wait", "20", "con", "up", clean_ssid], timeout=25)
+            else:
+                out, err = out_a, err_a
+
         if rc == 0:
             run_cmd(["/sbin/iwconfig", dev, "power", "off"], timeout=4)
             return True, f"Connected to Wi-Fi: {clean_ssid}"
-        return False, (err or out or "Wi-Fi connection failed")[:140]
+        return False, (err or out or "Wi-Fi connection failed (check password)")[:160]
 
     def wifi_disconnect(self):
         dev, _, _ = self._find_wifi_dev()
@@ -642,14 +666,20 @@ class HubBackend:
         if enabled:
             run_cmd(["rfkill", "unblock", "bluetooth"], timeout=4)
             run_cmd(["systemctl", "start", "bluetooth.service"], timeout=6)
-            time.sleep(0.8)
+            run_cmd(["hciconfig", "hci0", "up"], timeout=4)
+            time.sleep(0.6)
         rc, out, err = run_cmd(["bluetoothctl", "power", "on" if enabled else "off"], timeout=8)
+        if enabled:
+            run_cmd(["bluetoothctl", "pairable", "on"], timeout=4)
+            run_cmd(["bluetoothctl", "discoverable", "on"], timeout=4)
         ok = (rc == 0 and "succeeded" in (out + err).lower()) or rc == 0
         return ok, (f"Bluetooth {'ON' if enabled else 'OFF'}" if ok else (err or out)[:100])
 
     def bt_scan(self):
         run_cmd(["rfkill", "unblock", "bluetooth"], timeout=4)
+        run_cmd(["hciconfig", "hci0", "up"], timeout=4)
         run_cmd(["bluetoothctl", "power", "on"], timeout=5)
+        run_cmd(["bluetoothctl", "pairable", "on"], timeout=4)
         run_cmd(["bluetoothctl", "--timeout", "7", "scan", "on"], timeout=12)
         return self.bt_status()
 
@@ -661,13 +691,25 @@ class HubBackend:
         if act not in ("connect", "disconnect", "remove"):
             return False, "Invalid Bluetooth action"
         if act == "connect":
+            run_cmd(["rfkill", "unblock", "bluetooth"], timeout=4)
+            run_cmd(["hciconfig", "hci0", "up"], timeout=4)
+            run_cmd(["bluetoothctl", "power", "on"], timeout=5)
+            run_cmd(["bluetoothctl", "pairable", "on"], timeout=4)
             run_cmd(["bluetoothctl", "trust", clean_mac], timeout=6)
             _, info_out, _ = run_cmd(["bluetoothctl", "info", clean_mac], timeout=4)
             if "Paired: yes" not in info_out:
-                run_cmd(["bluetoothctl", "pair", clean_mac], timeout=14)
-            rc, out, err = run_cmd(["bluetoothctl", "connect", clean_mac], timeout=14)
-            ok = (rc == 0 and "connection successful" in (out + err).lower()) or (rc == 0 and "failed" not in (out + err).lower())
-            return ok, (f"Connected {clean_mac}" if ok else (out or err or "Could not connect (put device in pairing mode)")[-130:])
+                # BlueZ 5.50 requires --agent NoInputNoOutput for non-interactive SSP pairing
+                run_cmd(["bluetoothctl", "--agent", "NoInputNoOutput", "--timeout", "15", "pair", clean_mac], timeout=18)
+                time.sleep(1.0)
+            rc, out, err = run_cmd(["bluetoothctl", "--agent", "NoInputNoOutput", "--timeout", "14", "connect", clean_mac], timeout=18)
+            _, info_after, _ = run_cmd(["bluetoothctl", "info", clean_mac], timeout=4)
+            if "Connected: yes" in info_after:
+                return True, f"Connected to {clean_mac}"
+            if "Paired: yes" in info_after:
+                return True, f"Paired & Trusted {clean_mac} (ready — accept/connect on your device if prompted)"
+            detail = (out or err or "Pairing failed — put device in pairing mode").strip()
+            detail = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", detail)
+            return False, detail[-150:]
         if act == "disconnect":
             rc, out, err = run_cmd(["bluetoothctl", "disconnect", clean_mac], timeout=10)
             return (rc == 0), (f"Disconnected {clean_mac}" if rc == 0 else (err or out)[-120:])
@@ -1271,7 +1313,13 @@ HUB_HTML = r"""<!DOCTYPE html>
   const proto = window.location.protocol || "http:";
   let toastT = null;
   let allMovies = [];
+  let filteredMovies = [];
   let latestOverview = null;
+  let wifiNetsCache = [];
+  let wifiSavedCache = [];
+  let btDevsCache = [];
+  let agQueriesCache = [];
+  let svcListCache = [];
 
   function setLinks() {
     document.getElementById("appCinema").href = proto + "//" + host + ":8096/";
@@ -1323,13 +1371,21 @@ HUB_HTML = r"""<!DOCTYPE html>
         document.getElementById("wifiMeta").textContent = "Device: " + w.device + " (" + w.state + ") • Wired Ethernet remains active";
       }
       const saved = w.saved || [];
+      wifiSavedCache = saved;
       document.getElementById("wifiSavedBox").innerHTML = saved.length
         ? ('<div style="font-size:0.76rem;color:var(--muted);margin-bottom:5px;font-weight:700;">SAVED WI-FI NETWORKS</div><div class="btn-row">' +
-          saved.map(s => '<button class="mini-btn" onclick="quickConnectWifi(' + JSON.stringify(s) + ')">&#128246; ' + esc(s) + '</button>' +
-            '<button class="mini-btn" style="color:#FCA5A5;" onclick="forgetWifi(' + JSON.stringify(s) + ')">&times;</button>').join("") + '</div>')
+          saved.map((s, i) => '<button class="mini-btn" onclick="quickConnectWifiIdx(' + i + ')">&#128246; ' + esc(s) + '</button>' +
+            '<button class="mini-btn" style="color:#FCA5A5;" onclick="forgetWifiIdx(' + i + ')">&times;</button>').join("") + '</div>')
         : "";
     } catch (e) {}
   }
+
+  function openWifiIdx(i) {
+    const n = wifiNetsCache[i];
+    if (n) openWifiPrompt(n.ssid, n.security);
+  }
+  function quickConnectWifiIdx(i) { if (wifiSavedCache[i]) quickConnectWifi(wifiSavedCache[i]); }
+  function forgetWifiIdx(i) { if (wifiSavedCache[i]) forgetWifi(wifiSavedCache[i]); }
 
   async function scanWifi() {
     const btn = document.getElementById("btnWifiScan");
@@ -1338,12 +1394,13 @@ HUB_HTML = r"""<!DOCTYPE html>
       const res = await apiPost("/api/wifi/scan", {});
       if (!res.ok) { showToast(res.error || "Wi-Fi scan failed"); return; }
       const nets = res.networks || [];
-      document.getElementById("wifiNetList").innerHTML = nets.map(n =>
+      wifiNetsCache = nets;
+      document.getElementById("wifiNetList").innerHTML = nets.map((n, i) =>
         '<div class="q-item"><div class="q-dom ' + (n.in_use ? "" : "alw") + '">' +
         (n.in_use ? "&#9989; " : "&#128246; ") + '<b>' + esc(n.ssid) + '</b> <span style="color:var(--muted);font-size:0.74rem;">(' + n.signal + '% • ' + esc(n.security) + ')</span></div>' +
         (n.in_use
           ? '<span class="badge ok">Connected</span>'
-          : '<button class="btn btn-cyan" style="padding:5px 10px;font-size:0.78rem;" onclick="openWifiPrompt(' + JSON.stringify(n.ssid) + ',' + JSON.stringify(n.security) + ')">Connect</button>') +
+          : '<button class="btn btn-cyan" style="padding:5px 10px;font-size:0.78rem;" onclick="openWifiIdx(' + i + ')">Connect</button>') +
         '</div>'
       ).join("") || '<div style="font-size:0.82rem;color:var(--muted);">No Wi-Fi networks found.</div>';
       loadWifiStatus();
@@ -1408,15 +1465,20 @@ HUB_HTML = r"""<!DOCTYPE html>
       document.getElementById("btMeta").textContent = "Adapter: " + (bt.adapter_mac || "hci0") + " • " + (bt.devices || []).length + " device(s)";
     }
     const devs = bt.devices || [];
-    document.getElementById("btDevList").innerHTML = devs.map(d =>
+    btDevsCache = devs;
+    document.getElementById("btDevList").innerHTML = devs.map((d, i) =>
       '<div class="q-item"><div class="q-dom alw"><b>' + esc(d.name) + '</b> <span style="color:var(--muted);font-size:0.72rem;">' + esc(d.mac) +
       (d.connected ? ' • <span style="color:#86EFAC;">Connected</span>' : (d.paired ? ' • Paired' : '')) + '</span></div>' +
       '<div style="display:flex;gap:5px;">' +
       (d.connected
-        ? '<button class="mini-btn" onclick="btAct(' + JSON.stringify(d.mac) + ',\'disconnect\')">Disconnect</button>'
-        : '<button class="btn btn-green" style="padding:5px 10px;font-size:0.76rem;" onclick="btAct(' + JSON.stringify(d.mac) + ',\'connect\')">Connect</button>') +
-      '<button class="mini-btn" style="color:#FCA5A5;" onclick="btAct(' + JSON.stringify(d.mac) + ',\'remove\')">Forget</button></div></div>'
+        ? '<button class="mini-btn" onclick="btActIdx(' + i + ',\'disconnect\')">Disconnect</button>'
+        : '<button class="btn btn-green" style="padding:5px 10px;font-size:0.76rem;" onclick="btActIdx(' + i + ',\'connect\')">Connect</button>') +
+      '<button class="mini-btn" style="color:#FCA5A5;" onclick="btActIdx(' + i + ',\'remove\')">Forget</button></div></div>'
     ).join("") || '<div style="font-size:0.82rem;color:var(--muted);">No Bluetooth devices discovered yet. Put your device in pairing mode & tap Scan.</div>';
+  }
+  function btActIdx(i, action) {
+    const d = btDevsCache[i];
+    if (d) btAct(d.mac, action);
   }
 
   async function loadBtStatus() {
@@ -1495,13 +1557,17 @@ HUB_HTML = r"""<!DOCTYPE html>
   function renderMovies() {
     const q = (document.getElementById("movSearch").value || "").trim().toLowerCase();
     const list = allMovies.filter(m => !q || m.title.toLowerCase().includes(q));
+    filteredMovies = list;
     const cinBase = proto + "//" + host + ":8096";
-    document.getElementById("movList").innerHTML = list.map(m =>
+    document.getElementById("movList").innerHTML = list.map((m, i) =>
       '<div class="m-row"><img src="' + cinBase + '/thumb?path=' + encodeURIComponent(m.rel) + '" loading="lazy" />' +
       '<div class="m-info"><div class="m-t">' + esc(m.title) + '</div><div class="m-s">' + esc(m.cast || m.size_str) + '</div></div>' +
-      '<button class="btn btn-green" style="padding:7px 11px;" onclick="cinCmd(\'play_movie\',{rel:' + JSON.stringify(m.rel) + '})">&#9654;</button></div>'
+      '<button class="btn btn-green" style="padding:7px 11px;" onclick="launchMovieIdx(' + i + ')">&#9654;</button></div>'
     ).join("") || '<div class="m-s" style="padding:8px;">No movies found.</div>';
   }
+  function launchMovieIdx(i) { const m = filteredMovies[i]; if (m) cinCmd("play_movie", { rel: m.rel }); }
+  function agRuleIdx(i, mode) { const q = agQueriesCache[i]; if (q) agDomainRule(mode, q.domain); }
+  function restartSvcIdx(i) { const s = svcListCache[i]; if (s) restartService(s.name); }
 
   async function agToggle(enabled) {
     try {
@@ -1580,12 +1646,13 @@ HUB_HTML = r"""<!DOCTYPE html>
       const as = document.getElementById("agState");
       as.textContent = ag.protection_enabled ? "Strict ON" : "PAUSED";
       as.className = "badge " + (ag.protection_enabled ? "ok" : "amber");
-      document.getElementById("agQueryList").innerHTML = (ag.recent_queries || []).map(q =>
+      agQueriesCache = ag.recent_queries || [];
+      document.getElementById("agQueryList").innerHTML = agQueriesCache.map((q, i) =>
         '<div class="q-item"><div class="q-dom ' + (q.blocked ? "blk" : "alw") + '">' +
         (q.blocked ? "&#128683; " : "&#9989; ") + esc(q.domain) + '</div>' +
         (q.blocked
-          ? '<button class="mini-btn" onclick="agDomainRule(\'allow\',' + JSON.stringify(q.domain) + ')">Allow</button>'
-          : '<button class="mini-btn" onclick="agDomainRule(\'block\',' + JSON.stringify(q.domain) + ')">Block</button>') +
+          ? '<button class="mini-btn" onclick="agRuleIdx(' + i + ',\'allow\')">Allow</button>'
+          : '<button class="mini-btn" onclick="agRuleIdx(' + i + ',\'block\')">Block</button>') +
         '</div>'
       ).join("") || '<div style="font-size:0.82rem;color:var(--muted);">No recent queries yet.</div>';
     } else {
@@ -1614,10 +1681,11 @@ HUB_HTML = r"""<!DOCTYPE html>
     // AI Guard & Services
     document.getElementById("healStatus").textContent = String(heal.last_status || "unknown").toUpperCase();
     document.getElementById("healMeta").textContent = "Last Check: " + (heal.last_check || "--") + " • Brain: " + (heal.last_provider || "Local SRE");
-    document.getElementById("svcGrid").innerHTML = (d.services || []).map(s =>
+    svcListCache = d.services || [];
+    document.getElementById("svcGrid").innerHTML = svcListCache.map((s, i) =>
       '<div class="svc-item"><div class="svc-left"><span class="dot ' + (s.active ? "on" : "off") + '"></span>' +
       '<span class="svc-name">' + esc(s.name) + '</span></div>' +
-      (s.can_restart ? '<button class="mini-btn" onclick="restartService(' + JSON.stringify(s.name) + ')">Restart</button>' : '<span class="badge ' + (s.active ? "ok" : "red") + '">' + esc(s.state) + '</span>') +
+      (s.can_restart ? '<button class="mini-btn" onclick="restartSvcIdx(' + i + ')">Restart</button>' : '<span class="badge ' + (s.active ? "ok" : "red") + '">' + esc(s.state) + '</span>') +
       '</div>'
     ).join("");
     const hist = heal.history || [];
@@ -1658,7 +1726,7 @@ def make_hub_handler(backend):
 
     class HubHandler(BaseHTTPRequestHandler):
         def setup(self):
-            self.request.settimeout(20.0)
+            self.request.settimeout(45.0)
             super().setup()
 
         def log_message(self, format, *args):
