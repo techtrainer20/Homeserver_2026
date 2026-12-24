@@ -5,7 +5,7 @@ Engineered for Lenovo S10e (Debian i686, 1024x576 resolution, ~1GB RAM).
 Strictly BMP-compliant (U+0000 to U+FFFF) for Debian 32-bit Tcl/Tk.
 """
 
-DASHBOARD_VERSION = "3.0"
+DASHBOARD_VERSION = "4.1"
 
 import os
 import sys

@@ -218,7 +218,7 @@ class TestFullStackV19(unittest.TestCase):
             return r.status, dict(r.headers), r.read()
 
     def test_versions(self):
-        self.assertEqual(self.dash.DASHBOARD_VERSION, "3.0")
+        self.assertEqual(self.dash.DASHBOARD_VERSION, "4.1")
         self.assertEqual(self.cinema.CINEMA_VERSION, "2.0")
         self.assertEqual(self.bot.BOT_VERSION, "3.0")
         self.assertEqual(self.auth.AUTH_ALERT_VERSION, "2.0")
@@ -300,7 +300,7 @@ class TestFullStackV19(unittest.TestCase):
         code, _, html_b = self._req("/")
         html_s = html_b.decode("utf-8")
         self.assertEqual(code, 200)
-        self.assertIn("Wall Dashboard Control v3.0", html_s)
+        self.assertIn("Wall Dashboard Control v4.1", html_s)
         self.assertIn("Projector Cinema (:8096)", html_s)
         self.assertIn("Projector Remote (:8096)", html_s)
         self.assertIn("setRotationPaused(false)", html_s)
@@ -504,7 +504,7 @@ class TestFullStackV19(unittest.TestCase):
             "DASH_TOKEN": "TEST_SECRET_TOKEN_19",
             "CINEMA_URL": self.cin_url,
         }
-        self.assertIn("Wall Dashboard v3.0", self.bot.cmd_dash(bot_cfg))
+        self.assertIn("Wall Dashboard v4.1", self.bot.cmd_dash(bot_cfg))
         self.assertIn("Health Score:", self.bot.cmd_health(bot_cfg))
         self.assertIn("NEWYEAR", self.bot.cmd_celebrate(bot_cfg, "newyear"))
         self.assertIn("AUTO", self.bot.cmd_celebrate(bot_cfg, "auto"))

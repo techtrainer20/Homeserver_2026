@@ -11,7 +11,7 @@ Turn an old **1 GB RAM / 32-bit laptop** (like a Lenovo IdeaPad S10e running Deb
 
 ---
 
-## Live Wall Dashboard Screenshots (`1024x576` — `v3.0`)
+## Live Wall Dashboard Screenshots (`1024x576` — `v4.1`)
 
 | Main Dashboard (Clock, Weather, Events & Online Photos) | System Health Slide (Health Score, Bandwidth, Services & Security) |
 | :---: | :---: |
@@ -25,7 +25,14 @@ Turn an old **1 GB RAM / 32-bit laptop** (like a Lenovo IdeaPad S10e running Deb
 | :---: |
 | ![Server Photos Slide](docs/screenshots/server-photos.png) |
 
-### What's New in `homeserver_2026` v3.0 — Automatic Event & Festival Celebration Engine (2027 Fireworks!)
+### What's New in `homeserver_2026` v4.1 — VickyHome Hub PWA, 4K Projector Clarity, Safe AI Auto-Healer & Hardware Tuning
+- **VickyHome Hub Unified Control Center (`:80`, [hub/vickyhome-hub.py](hub/vickyhome-hub.py)):** One installable PWA web app (`http://<server-ip>`) bringing every feature into 7 clean tabs (~14 MB RAM, pure Python stdlib): **Home Overview**, **Wall Display**, **Projector Cinema**, **1-Tap Wi-Fi & Bluetooth Manager (`nmcli` + `bluetoothctl`)**, **AdGuard 1-Tap Domain Block/Allow**, **AI Guard & Safe Service Restarts**, and **Maintenance Tools**.
+- **Projector 4K-Like Clarity Engine (`:8096`, [cinema/vickyhome-cinema.py](cinema/vickyhome-cinema.py)):** Real-time client GPU **WebGL FidelityFX CAS** sharpening + projector black-depth / filmic micro-contrast + HDR vibrance + 8-bit anti-banding dither, live **Split-Screen A/B Compare (`[B]`)**, **4K Tune sliders**, **Playback/Buffer Stats HUD (`[I]`)**, and **512 KB zero-allocation HTTP Range streaming** (`TCP_NODELAY`, `ETag`/`Cache-Control`, zero quality loss).
+- **Safe AI Auto-Healer (`v3.1`, [scripts/vickyhome-ai-healer.py](scripts/vickyhome-ai-healer.py)):** Runs every 5 minutes via systemd timer (**0 MB idle RAM**) with automatic **Free AI failover** (**Google Gemini Free** → **Groq Free `openai/gpt-oss-20b` / `qwen/qwen3.8-27b` / `openai/gpt-oss-120b`** → **OpenRouter Free** → **Offline Local SRE Engine**), strict allowlisted auto-healing (never arbitrary shell), secret scrubbing, cooldown caps, Telegram alerts, and `/heal` bot commands.
+- **Wall Dashboard Live USB & External Webcam Icons + Cooler 8 FPS FX:** Auto-detects plugged-in USB drives (`USB`) and external USB webcams (`CAM`, ignoring built-in `Lenovo EasyCamera`) via `/sys` with compact vector header pills, plus **Minimal Night Clock (`/api/night_sleep`)** and **Health Score**.
+- **1 GB Netbook Server & Hardware Optimization Suite:** Lazy-loads OpenCV/NumPy in Telegram bot (**-60 MB RAM**), [scripts/optimize_server.sh](scripts/optimize_server.sh), [scripts/optimize_hardware.sh](scripts/optimize_hardware.sh) (`schedutil`, `1024 KB` HDD/USB read-ahead, USB webcam stability, `zram0 page-cluster=0`, Cinema/AdGuard QoS), and [scripts/enable_wifi_bt.sh](scripts/enable_wifi_bt.sh) for Broadcom BCM4312 + Bluetooth.
+
+### Earlier Release (`v3.0`) — Automatic Event & Festival Celebration Engine (2027 Fireworks!)
 - **Auto Event-Triggered Themes & Live Canvas Animations:** Automatically switches the entire wall dashboard palette and renders lightweight (~12 FPS, 0% idle CPU on normal days) Tkinter Canvas animations whenever a holiday or custom event in `~/dashboard_events.json` arrives:
   - **🎆 New Year 2027 (`Dec 31` live countdown & `Jan 1–2`):** Midnight Royal Gold theme + exploding multi-color **Fireworks** + live `COUNTDOWN TO 2027: HHh MMm SSs` banner!
   - **🎄 Christmas (`Dec 24–25`):** Evergreen & Crimson Gold theme + gentle drifting **Snowflakes**.
@@ -55,7 +62,9 @@ Turn an old **1 GB RAM / 32-bit laptop** (like a Lenovo IdeaPad S10e running Deb
 
 | Service | Port / Protocol | Purpose |
 | :--- | :---: | :--- |
-| **AdGuard Home** | `53/udp,tcp` & `:8081` (`:3000` setup) | Network-wide DNS ad & tracker blocking for every phone/TV on your Wi-Fi |
+| **VickyHome Hub (PWA)** | `:80` | All-in-one Control Center web app (Wall, 4K Cinema, Wi-Fi/BT, AdGuard, AI Guard, Maintenance) |
+| **AdGuard Home** | `53/udp,tcp` & `:8081` (`:3000` setup) | Network-wide DNS ad & strict redirect/popunder blocker for every phone/TV on your Wi-Fi |
+| **AI Auto-Healer** | 5-min timer | 0 MB idle RAM self-healing watchdog using Free Gemini/Groq/OpenRouter + offline SRE engine |
 | **Projector Cinema** | `:8096` | Netflix-style dark movie theater over `/home/shared` & USB drives (D-pad remote, Resume, `.srt` subtitles, VLC/MX links) |
 | **FileBrowser** | `:8080` | Clean web file manager over `/home/shared` (upload wall photos to `dashboard_photos` & movies to `Movies`) |
 | **Copyparty** | `:3923` | Ultra-fast drag-and-drop file upload, resumable transfers & `/shr` share links |
