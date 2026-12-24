@@ -57,7 +57,6 @@ ALLOWED_RESTART_SERVICES = (
     "AdGuardHome",
     "tailscaled",
     "filebrowser",
-    "copyparty",
     "smbd",
     "cups",
     "vicky-print-agent",
@@ -1578,7 +1577,6 @@ HUB_HTML = r"""<!DOCTYPE html>
           <a class="app-tile" id="appRemote" target="_blank"><span class="ic">&#128241;</span><span class="nm">Cinema Remote</span><span class="ds">Phone Controller</span></a>
           <a class="app-tile" href="/ambient" target="_blank"><span class="ic">&#127756;</span><span class="nm">4K Ambient Lounge</span><span class="ds">Fireplace, Rain &amp; Audio</span></a>
           <a class="app-tile" id="appFiles" target="_blank"><span class="ic">&#128193;</span><span class="nm">FileBrowser</span><span class="ds">Browse &amp; Upload (:8080)</span></a>
-          <a class="app-tile" id="appCopy" target="_blank"><span class="ic">&#128228;</span><span class="nm">CopyParty</span><span class="ds">Fast File Drop (:3923)</span></a>
           <a class="app-tile" id="appAdg" target="_blank"><span class="ic">&#128737;</span><span class="nm">AdGuard Home</span><span class="ds">Strict DNS Blocker (:8081)</span></a>
           <a class="app-tile" id="appWall" target="_blank"><span class="ic">&#128421;</span><span class="nm">Wall Remote</span><span class="ds">Notes &amp; Upload (:8765)</span></a>
           <a class="app-tile" id="appCockpit" target="_blank"><span class="ic">&#9881;</span><span class="nm">Cockpit Linux</span><span class="ds">Full Admin (:9090)</span></a>
@@ -1865,7 +1863,6 @@ HUB_HTML = r"""<!DOCTYPE html>
     document.getElementById("openCinFull").href = proto + "//" + host + ":8096/";
     document.getElementById("appRemote").href = proto + "//" + host + ":8096/remote";
     document.getElementById("appFiles").href = proto + "//" + host + ":8080/";
-    document.getElementById("appCopy").href = proto + "//" + host + ":3923/";
     document.getElementById("appAdg").href = proto + "//" + host + ":8081/";
     document.getElementById("openAgAdmin").href = proto + "//" + host + ":8081/";
     document.getElementById("appWall").href = proto + "//" + host + ":8765/";

@@ -94,7 +94,6 @@ WMO_CODES = {
 MONITORED_SERVICES = [
     ("AdGuardHome", "AdGuardHome.service"),
     ("Tailscale", "tailscaled.service"),
-    ("Copyparty", "copyparty.service"),
     ("FileBrowser", "filebrowser.service"),
     ("Projector Cinema", "vickyhome-cinema.service"),
     ("Samba SMB", "smbd.service"),
@@ -1822,8 +1821,7 @@ def cmd_status(_cfg):
     core_units = [
         ("AdGuardHome", "AdGuardHome.service"),
         ("Tailscale", "tailscaled.service"),
-        ("Copyparty", "copyparty.service"),
-        ("FileBrowser", "filebrowser.service"),
+            ("FileBrowser", "filebrowser.service"),
         ("Samba", "smbd.service"),
         ("SSH", "ssh.service"),
         ("AuthAlert", "vickyhome-auth-alert.service"),
@@ -1942,8 +1940,7 @@ def cmd_briefing(cfg):
     core_units = [
         ("AdGuardHome", "AdGuardHome.service"),
         ("Tailscale", "tailscaled.service"),
-        ("Copyparty", "copyparty.service"),
-        ("FileBrowser", "filebrowser.service"),
+            ("FileBrowser", "filebrowser.service"),
         ("Samba", "smbd.service"),
         ("SSH", "ssh.service"),
         ("AuthAlert", "vickyhome-auth-alert.service"),

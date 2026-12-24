@@ -733,7 +733,6 @@ SECURITY_STATE_FILE = "/var/lib/vickyhome-tgbot/security_state.json"
 CORE_SERVICE_SPECS = [
     ("AGH", "AdGuardHome.service"),
     ("FB", "filebrowser.service"),
-    ("CP", "copyparty.service"),
     ("SMB", "smbd.service"),
     ("TS", "tailscaled.service"),
     ("BOT", "vickyhome-telegram-bot.service"),
@@ -5834,7 +5833,7 @@ class DashboardApp:
             c.create_text(mw // 2, 212, text="No photos found in /home/shared/dashboard_photos", fill="#F8FAFC", font=("DejaVu Sans", 12, "bold"))
             c.create_text(
                 mw // 2, 250,
-                text="Upload JPG, JPEG, PNG, WEBP, BMP, or GIF via FileBrowser (:8080), Copyparty (:3923), or Samba",
+                text="Upload JPG, JPEG, PNG, WEBP, BMP, or GIF via FileBrowser (:8080) or Samba",
                 fill="#94A3B8", font=("DejaVu Sans", 10)
             )
             c.create_text(mw // 2, 290, text="Newly uploaded photos appear automatically here", fill="#34D399", font=("DejaVu Sans", 10, "bold"))
