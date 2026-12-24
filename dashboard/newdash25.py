@@ -763,12 +763,15 @@ def detect_usb_and_ext_cam():
                 real = os.path.realpath(dp)
                 if "/usb" not in real:
                     continue
-                size_gb = 0
+                sectors = 0
                 try:
                     sectors = int(open(os.path.join(dp, "size")).read().strip())
-                    size_gb = int(round((sectors * 512.0) / (1000.0 ** 3)))
                 except Exception:
-                    pass
+                    sectors = 0
+                # Skip empty built-in card-reader slots (size == 0) so icon disappears when USB is unplugged
+                if sectors <= 0:
+                    continue
+                size_gb = int(round((sectors * 512.0) / (1000.0 ** 3)))
                 dev_prefix = f"/dev/{dev}"
                 is_mounted = any(m == dev_prefix or m.startswith(dev_prefix) for m in mounted_devs)
                 usb_devs.append({"dev": dev, "size_gb": size_gb, "mounted": is_mounted})
@@ -6354,7 +6357,7 @@ class DashboardApp:
 
     def _update_peripheral_icons(self, hdr_bg):
         now_t = time.time()
-        if (now_t - self._hw_last_check) >= 5.0:
+        if (now_t - self._hw_last_check) >= 2.0:
             self._hw_last_check = now_t
             info = detect_usb_and_ext_cam()
             with STATE.lock:
