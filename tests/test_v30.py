@@ -10,6 +10,7 @@ import py_compile
 import shutil
 import tempfile
 import threading
+import time
 import types
 import unittest
 import urllib.error
@@ -617,7 +618,7 @@ class TestFullStackV19(unittest.TestCase):
 
     def test_vickyhome_hub_pwa_e2e_and_security(self):
         hub = _load_module("hub_test", REPO_ROOT / "hub" / "vickyhome-hub.py")
-        self.assertEqual(hub.HUB_VERSION, "4.1")
+        self.assertEqual(hub.HUB_VERSION, "5.0")
 
         # 1. Security helpers: LAN/Tailscale IP guard, domain, MAC & SSID sanitizers
         self.assertTrue(hub.is_private_client_ip("127.0.0.1"))
@@ -645,6 +646,10 @@ class TestFullStackV19(unittest.TestCase):
                 "LAN_ONLY": "1",
             },
             dash_conf_path=str(dash_cfg_f),
+            presence_path=str(td / "presence.json"),
+            events_path=str(td / "events.json"),
+            healer_conf_path=str(td / "no_healer.conf"),
+            tgbot_conf_path=str(td / "no_tgbot.conf"),
         )
         srv = hub._ThreadingHubServer(("127.0.0.1", 0), hub.make_hub_handler(backend))
         port = srv.server_address[1]
@@ -656,8 +661,15 @@ class TestFullStackV19(unittest.TestCase):
             c_h, _, b_h = self._req("/", base=hub_url, token=None)
             self.assertEqual(c_h, 200)
             txt = b_h.decode("utf-8")
-            for marker in ("VickyHome Hub", "2027 Fireworks", "4K Clarity", "Free AI Audit", "Block Forever", "Wi-Fi Manager", "Bluetooth Manager"):
+            for marker in ("VickyHome Hub", "2027 Fireworks", "4K Clarity", "Free AI Audit", "Block Forever", "Wi-Fi Manager", "Bluetooth Manager", "AI Morning Anchor", "Who's Home Arrival Board", "4K Projector Ambient Lounge"):
                 self.assertIn(marker, txt)
+
+            # 4K Projector Ambient Lounge page (/ambient)
+            c_amb, _, b_amb = self._req("/ambient", base=hub_url, token=None)
+            self.assertEqual(c_amb, 200)
+            amb_txt = b_amb.decode("utf-8")
+            for marker in ("drawFireplace", "drawRain", "drawAurora", "drawFireworks", "makeNoiseBuffer", "playFireworkPop"):
+                self.assertIn(marker, amb_txt)
 
             c_m, _, b_m = self._req("/manifest.json", base=hub_url, token=None)
             self.assertEqual(c_m, 200)
@@ -669,7 +681,7 @@ class TestFullStackV19(unittest.TestCase):
 
             c_hl, _, b_hl = self._req("/api/health", base=hub_url, token=None)
             self.assertEqual(c_hl, 200)
-            self.assertEqual(json.loads(b_hl.decode("utf-8"))["version"], "4.1")
+            self.assertEqual(json.loads(b_hl.decode("utf-8"))["version"], "5.0")
 
             # Bridged Wall Dashboard action & strict endpoint allowlist
             c_d, _, b_d = self._req("/api/dash/action", method="POST", body={"endpoint": "celebration", "payload": {"mode": "newyear"}}, base=hub_url, token=None)
@@ -704,6 +716,43 @@ class TestFullStackV19(unittest.TestCase):
                 self._req("/api/wifi/connect", method="POST", body={"ssid": ""}, base=hub_url, token=None)
             self.assertEqual(ctx_wf.exception.code, 400)
             ctx_wf.exception.close()
+
+            # v5.0 AI Morning Anchor (offline fallback works with zero API keys)
+            backend._fetch_top_headlines = lambda limit=4: ["[World] Test Headline"]
+            c_anc, _, b_anc = self._req("/api/anchor/briefing", method="POST", body={"force": True}, base=hub_url, token=None)
+            self.assertEqual(c_anc, 200)
+            anc = json.loads(b_anc.decode("utf-8"))
+            self.assertTrue(anc["ok"])
+            self.assertIn("Vicky", anc["speech_text"])
+            c_al, _, b_al = self._req("/api/anchor/latest", base=hub_url, token=None)
+            self.assertEqual(c_al, 200)
+            self.assertEqual(json.loads(b_al.decode("utf-8"))["speech_text"], anc["speech_text"])
+
+            # v5.0 Who's Home Smart Arrival Board + Welcome Banner on Wall Display
+            c_pa, _, b_pa = self._req("/api/presence/add", method="POST", body={"name": "Vicky", "mac": "AA:BB:CC:DD:EE:FF", "ip": "192.168.1.99"}, base=hub_url, token=None)
+            self.assertEqual(c_pa, 200)
+            self.assertTrue(json.loads(b_pa.decode("utf-8"))["ok"])
+
+            c_ps, _, b_ps = self._req("/api/presence/status", base=hub_url, token=None)
+            self.assertEqual(c_ps, 200)
+            self.assertEqual(len(json.loads(b_ps.decode("utf-8"))["members"]), 1)
+
+            # Simulate Away (>180s) -> Arrival in synthetic ARP table
+            arp_f = td / "arp"
+            arp_f.write_text("IP address       HW type     Flags       HW address            Mask     Device\n", encoding="utf-8")
+            backend._presence_runtime["AA:BB:CC:DD:EE:FF"] = {"home": False, "last_seen": 0.0, "arrived_at": "", "away_since": time.time() - 300, "ip": "192.168.1.99"}
+            arp_f.write_text("IP address       HW type     Flags       HW address            Mask     Device\n192.168.1.99     0x1         0x2         aa:bb:cc:dd:ee:ff     *        enp2s0\n", encoding="utf-8")
+            arrivals = backend.poll_presence_once(arp_path=str(arp_f), ping_members=False)
+            self.assertEqual(len(arrivals), 1)
+            self.assertEqual(arrivals[0]["name"], "Vicky")
+
+            c_tw, _, b_tw = self._req("/api/presence/test_welcome", method="POST", body={"name": "Vicky"}, base=hub_url, token=None)
+            self.assertEqual(c_tw, 200)
+            self.assertIn("Welcome Home, Vicky!", json.loads(b_tw.decode("utf-8"))["status"])
+
+            c_pr, _, b_pr = self._req("/api/presence/remove", method="POST", body={"id": "AA:BB:CC:DD:EE:FF"}, base=hub_url, token=None)
+            self.assertEqual(c_pr, 200)
+            self.assertTrue(json.loads(b_pr.decode("utf-8"))["ok"])
         finally:
             srv.shutdown()
             srv.server_close()

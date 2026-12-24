@@ -11,7 +11,7 @@ Brings every home server feature into ONE clean mobile + desktop web app:
 - Tools: Tailscale/LAN links, Safe cache/log cleanup, Poster refresh, System summary
 """
 
-HUB_VERSION = "4.1"
+HUB_VERSION = "5.0"
 
 import base64
 import datetime
@@ -29,10 +29,27 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+# Prefer IPv4 for outbound HTTPS (tailscale0 advertises IPv6 even when ISP IPv6 is unreachable)
+_ORIG_GETADDRINFO = socket.getaddrinfo
+
+
+def _ipv4_first_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    res = _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
+    v4 = [r for r in res if r[0] == socket.AF_INET]
+    return v4 if v4 else res
+
+
+socket.getaddrinfo = _ipv4_first_getaddrinfo
 
 CONF_PATH = "/etc/vickyhome-hub.conf"
 DASH_CONF_PATH = "/home/vicky/dashboard_config.json"
+EVENTS_PATH = "/home/vicky/dashboard_events.json"
+HEALER_CONF_PATH = "/etc/vickyhome-ai-healer.conf"
+TGBOT_CONF_PATH = "/etc/vickyhome-tgbot.conf"
+PRESENCE_PATH = "/etc/vickyhome-presence.json"
 HEALER_BIN = "/usr/local/bin/vickyhome-ai-healer.py"
 HEALER_STATE = "/var/lib/vickyhome-ai-healer/state.json"
 
@@ -128,6 +145,35 @@ def sanitize_ssid(raw):
     return s
 
 
+def sanitize_ip(raw):
+    s = (raw or "").strip()
+    try:
+        ipaddress.IPv4Address(s)
+        return s
+    except ValueError:
+        return ""
+
+
+def read_arp_table(arp_path="/proc/net/arp"):
+    """Instant kernel ARP reader (<0.1ms, zero subprocess) returning active LAN devices."""
+    devices = []
+    try:
+        with open(arp_path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()[1:]
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 6:
+                continue
+            ip, flags, mac, dev = parts[0], parts[2], parts[3].upper(), parts[5]
+            if mac in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF") or not sanitize_mac(mac):
+                continue
+            reachable = (flags != "0x0")
+            devices.append({"ip": ip, "mac": mac, "dev": dev, "reachable": reachable})
+    except Exception:
+        pass
+    return devices
+
+
 def run_cmd(cmd, timeout=8):
     try:
         p = subprocess.run(
@@ -143,14 +189,34 @@ def run_cmd(cmd, timeout=8):
 
 
 class HubBackend:
-    def __init__(self, cfg, dash_conf_path=DASH_CONF_PATH, healer_bin=HEALER_BIN, healer_state=HEALER_STATE):
+    def __init__(
+        self,
+        cfg,
+        dash_conf_path=DASH_CONF_PATH,
+        healer_bin=HEALER_BIN,
+        healer_state=HEALER_STATE,
+        presence_path=PRESENCE_PATH,
+        events_path=EVENTS_PATH,
+        healer_conf_path=HEALER_CONF_PATH,
+        tgbot_conf_path=TGBOT_CONF_PATH,
+    ):
         self.cfg = dict(cfg)
         self.dash_conf_path = dash_conf_path
         self.healer_bin = healer_bin
         self.healer_state = healer_state
+        self.presence_path = presence_path
+        self.events_path = events_path
+        self.healer_conf_path = healer_conf_path
+        self.tgbot_conf_path = tgbot_conf_path
         self.dash_url = self.cfg.get("DASH_URL", "http://127.0.0.1:8765").rstrip("/")
         self.cinema_url = self.cfg.get("CINEMA_URL", "http://127.0.0.1:8096").rstrip("/")
         self.adguard_url = self.cfg.get("ADGUARD_URL", "http://127.0.0.1:8081").rstrip("/")
+        self._anchor_lock = threading.Lock()
+        self._anchor_cache = None
+        self._presence_lock = threading.Lock()
+        self._presence_runtime = {}  # id -> {home, last_seen, arrived_at, away_since}
+        self._presence_events = []
+        self._presence_stop = threading.Event()
 
     def _read_dash_conf(self):
         try:
@@ -716,6 +782,423 @@ class HubBackend:
         rc, out, err = run_cmd(["bluetoothctl", "remove", clean_mac], timeout=10)
         return (rc == 0), (f"Removed {clean_mac}" if rc == 0 else (err or out)[-120:])
 
+    # ---------- AI Morning Anchor (v5.0 - Free Groq/Gemini + Offline Fallback) ----------
+    def _load_ai_keys(self):
+        keys = {}
+        for p in (self.tgbot_conf_path, self.healer_conf_path):
+            kv = parse_kv_file(p)
+            for k in ("GEMINI_API_KEY", "GEMINI_MODEL", "GROQ_API_KEY", "GROQ_MODEL", "OPENROUTER_API_KEY", "OPENROUTER_MODEL"):
+                if kv.get(k):
+                    keys[k] = kv[k]
+        return keys
+
+    def _fetch_top_headlines(self, limit=4):
+        feeds = [
+            ("World", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+            ("India", "https://timesofindia.indiatimes.com/rssfeedstopstories.cms"),
+        ]
+        out = []
+        seen = set()
+        for src, url in feeds:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": f"VickyHome-Hub/{HUB_VERSION}"})
+                with urllib.request.urlopen(req, timeout=4) as r:
+                    raw = r.read(160000)
+                root = ET.fromstring(raw)
+                for item in root.findall(".//item")[:4]:
+                    t = (item.findtext("title") or "").strip()
+                    if t and t.lower() not in seen:
+                        seen.add(t.lower())
+                        out.append(f"[{src}] {t[:115]}")
+                        if len(out) >= limit:
+                            return out
+            except Exception:
+                pass
+        return out
+
+    def _upcoming_events(self, limit=3):
+        today = datetime.date.today()
+        found = []
+        try:
+            if os.path.isfile(self.events_path):
+                with open(self.events_path, "r", encoding="utf-8") as ef:
+                    data = json.load(ef)
+                evs = data.get("events", data) if isinstance(data, dict) else data
+                for ev in (evs or []):
+                    d_str = str(ev.get("date", "")).strip()
+                    title = str(ev.get("title", "")).strip()
+                    if not d_str or not title:
+                        continue
+                    try:
+                        dt = datetime.datetime.strptime(d_str[:10], "%Y-%m-%d").date()
+                        diff = (dt - today).days
+                        if 0 <= diff <= 30:
+                            when = "TODAY" if diff == 0 else ("Tomorrow" if diff == 1 else f"in {diff} days")
+                            found.append((diff, f"{title} ({when})"))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        found.sort(key=lambda x: x[0])
+        return [x[1] for x in found[:limit]]
+
+    def _fetch_anchor_weather(self, dash_data):
+        w = dash_data.get("weather") if isinstance(dash_data, dict) else None
+        if isinstance(w, dict) and w.get("temp"):
+            return f"{w.get('temp')} ({w.get('cond', w.get('condition', 'Clear'))})"
+        try:
+            url = "https://api.open-meteo.com/v1/forecast?latitude=10.9601&longitude=78.0766&current=temperature_2m,relative_humidity_2m&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=Asia%2FKolkata&forecast_days=1"
+            with urllib.request.urlopen(url, timeout=4) as r:
+                d = json.loads(r.read().decode("utf-8"))
+            cur = d.get("current", {})
+            day = d.get("daily", {})
+            t = cur.get("temperature_2m", "--")
+            hi = (day.get("temperature_2m_max") or ["--"])[0]
+            lo = (day.get("temperature_2m_min") or ["--"])[0]
+            rain = (day.get("precipitation_probability_max") or [0])[0]
+            return f"{t}°C (High {hi}°C / Low {lo}°C, Rain chance {rain}%)"
+        except Exception:
+            return "Weather unavailable offline"
+
+    def _call_anchor_ai(self, prompt, keys):
+        # 1. Try Groq Free first (ultra-fast for interactive voice briefing)
+        if keys.get("GROQ_API_KEY"):
+            g_models = [keys.get("GROQ_MODEL", "openai/gpt-oss-20b")]
+            for fb in ("openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b"):
+                if fb not in g_models:
+                    g_models.append(fb)
+            for mdl in g_models:
+                try:
+                    payload = {
+                        "model": mdl,
+                        "temperature": 0.5,
+                        "max_tokens": 260,
+                        "messages": [
+                            {"role": "system", "content": "You are a warm, crisp home-server news & weather anchor. Write plain spoken English with no markdown symbols, hashtags, or emojis."},
+                            {"role": "user", "content": prompt},
+                        ],
+                    }
+                    req = urllib.request.Request(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": "Bearer " + keys["GROQ_API_KEY"],
+                            "User-Agent": f"VickyHome-Hub/{HUB_VERSION}",
+                        },
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=14) as r:
+                        data = json.loads(r.read().decode("utf-8", "replace"))
+                    txt = (data["choices"][0]["message"]["content"] or "").strip()
+                    if len(txt) >= 30:
+                        return txt, f"Groq Free ({mdl})"
+                except Exception:
+                    pass
+
+        # 2. Try Google Gemini Free
+        if keys.get("GEMINI_API_KEY"):
+            for mdl in (keys.get("GEMINI_MODEL", "gemini-2.5-flash"), "gemini-flash-lite-latest", "gemini-2.0-flash"):
+                try:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(mdl)}:generateContent?key={urllib.parse.quote(keys['GEMINI_API_KEY'])}"
+                    payload = {
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {"temperature": 0.5, "maxOutputTokens": 260},
+                    }
+                    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+                    with urllib.request.urlopen(req, timeout=14) as r:
+                        data = json.loads(r.read().decode("utf-8", "replace"))
+                    txt = (data["candidates"][0]["content"]["parts"][0]["text"] or "").strip()
+                    if len(txt) >= 30:
+                        return txt, f"Gemini Free ({mdl})"
+                except Exception:
+                    pass
+
+        # 3. Try OpenRouter Free
+        if keys.get("OPENROUTER_API_KEY"):
+            try:
+                mdl = keys.get("OPENROUTER_MODEL", "openrouter/free")
+                payload = {
+                    "model": mdl,
+                    "temperature": 0.5,
+                    "max_tokens": 260,
+                    "messages": [{"role": "user", "content": prompt}],
+                }
+                req = urllib.request.Request(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer " + keys["OPENROUTER_API_KEY"]},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=14) as r:
+                    data = json.loads(r.read().decode("utf-8", "replace"))
+                txt = (data["choices"][0]["message"]["content"] or "").strip()
+                if len(txt) >= 30:
+                    return txt, f"OpenRouter ({mdl})"
+            except Exception:
+                pass
+        return None, ""
+
+    def generate_morning_briefing(self, force=False):
+        with self._anchor_lock:
+            if not force and self._anchor_cache and (time.time() - self._anchor_cache.get("ts", 0)) < 1800:
+                return self._anchor_cache
+
+        now = datetime.datetime.now()
+        hr = now.hour
+        greet = "Good morning" if hr < 12 else ("Good afternoon" if hr < 17 else "Good evening")
+        dash = self.dash_status()
+        sys_m = self.get_system_metrics()
+        ag = self.adguard_summary()
+        weather = self._fetch_anchor_weather(dash)
+        events = self._upcoming_events(3)
+        headlines = self._fetch_top_headlines(4)
+
+        ev_str = ", ".join(events) if events else "No special calendar events today"
+        hd_str = " | ".join(headlines[:3]) if headlines else "Headlines unavailable offline"
+        ads_str = f"{ag.get('blocked_queries', 0)} ads blocked ({ag.get('blocked_pct', 0)}%)" if ag.get("online") else "AdGuard running"
+        srv_str = f"{sys_m['mem']['avail_mb']} MB RAM free, CPU {sys_m['temp_c']}°C, {sys_m['disk']['free_gb']} GB disk free"
+
+        prompt = (
+            f"Write a friendly, natural 45-second spoken home briefing (90 to 120 words, plain text, no bullet points or markdown) "
+            f"starting with '{greet}, Vicky!'. Today is {now.strftime('%A, %d %B %Y')}.\n"
+            f"- Local Thalavapalayam weather: {weather}\n"
+            f"- Upcoming events: {ev_str}\n"
+            f"- Top headlines: {hd_str}\n"
+            f"- Home server status: {srv_str}, {ads_str}.\n"
+            f"End with one short upbeat sign-off line."
+        )
+
+        keys = self._load_ai_keys()
+        speech, provider = self._call_anchor_ai(prompt, keys)
+        if not speech:
+            provider = "Local Anchor Fallback"
+            speech = (
+                f"{greet}, Vicky! Today is {now.strftime('%A, %d %B %Y')}. "
+                f"In Thalavapalayam, current weather is {weather}. "
+                f"Coming up on your calendar: {ev_str}. "
+                f"Top news highlights: {hd_str}. "
+                f"Your home server is running smoothly with {srv_str} and {ads_str}. "
+                f"Have a wonderful day ahead!"
+            )
+        speech = re.sub(r"[*_#`]+", "", speech).strip()
+
+        res = {
+            "ok": True,
+            "ts": int(time.time()),
+            "generated_at": now.strftime("%I:%M %p, %d %b"),
+            "greeting": f"{greet}, Vicky!",
+            "provider": provider,
+            "speech_text": speech,
+            "weather": weather,
+            "events": events,
+            "headlines": headlines,
+            "server": f"{srv_str} • {ads_str}",
+        }
+        with self._anchor_lock:
+            self._anchor_cache = res
+        return res
+
+    # ---------- "Who's Home" Smart Arrival Board (v5.0 - Passive ARP + Welcome Banner) ----------
+    def _load_presence_roster(self):
+        try:
+            if os.path.isfile(self.presence_path):
+                with open(self.presence_path, "r", encoding="utf-8") as pf:
+                    data = json.load(pf)
+                if isinstance(data, list):
+                    return data
+        except Exception:
+            pass
+        return []
+
+    def _save_presence_roster(self, roster):
+        try:
+            parent = os.path.dirname(self.presence_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = self.presence_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(roster, f, indent=2)
+            os.replace(tmp, self.presence_path)
+            return True
+        except Exception:
+            return False
+
+    def poll_presence_once(self, arp_path="/proc/net/arp", ping_members=True):
+        roster = self._load_presence_roster()
+        if ping_members:
+            for m in roster:
+                ip = sanitize_ip(m.get("ip", ""))
+                if ip:
+                    run_cmd(["ping", "-c", "1", "-W", "1", ip], timeout=2)
+
+        arp = read_arp_table(arp_path)
+        by_mac = {d["mac"]: d for d in arp}
+        by_ip = {d["ip"]: d for d in arp}
+        now_ts = time.time()
+        now_str = datetime.datetime.now().strftime("%I:%M %p")
+        arrivals = []
+
+        with self._presence_lock:
+            for m in roster:
+                mid = str(m.get("id") or m.get("mac") or m.get("ip"))
+                mac = sanitize_mac(m.get("mac", ""))
+                ip = sanitize_ip(m.get("ip", ""))
+                hit = None
+                if mac and mac in by_mac and by_mac[mac]["reachable"]:
+                    hit = by_mac[mac]
+                elif ip and ip in by_ip and by_ip[ip]["reachable"]:
+                    hit = by_ip[ip]
+
+                rt = self._presence_runtime.get(mid)
+                if rt is None:
+                    # First observation after boot: initialize cleanly without false welcome spam
+                    rt = {
+                        "home": bool(hit),
+                        "last_seen": now_ts if hit else 0.0,
+                        "arrived_at": now_str if hit else "",
+                        "away_since": 0.0 if hit else now_ts,
+                        "ip": hit["ip"] if hit else ip,
+                    }
+                    self._presence_runtime[mid] = rt
+                    continue
+
+                if hit:
+                    was_away_long = (not rt["home"]) and rt.get("away_since", 0) > 0 and ((now_ts - rt["away_since"]) >= 180)
+                    rt["last_seen"] = now_ts
+                    rt["ip"] = hit["ip"]
+                    if not rt["home"]:
+                        rt["home"] = True
+                        rt["arrived_at"] = now_str
+                        rt["away_since"] = 0.0
+                        if was_away_long:
+                            arrivals.append(m)
+                            self._presence_events.append({
+                                "ts": now_str,
+                                "name": m.get("name", "Member"),
+                                "event": "Arrived Home",
+                            })
+                            self._presence_events = self._presence_events[-12:]
+                else:
+                    # 3-minute grace window prevents false Away while phone sleeps Wi-Fi
+                    if rt["home"] and (now_ts - rt.get("last_seen", 0)) >= 180:
+                        rt["home"] = False
+                        rt["away_since"] = now_ts
+                        self._presence_events.append({
+                            "ts": now_str,
+                            "name": m.get("name", "Member"),
+                            "event": "Left Home",
+                        })
+                        self._presence_events = self._presence_events[-12:]
+
+        for m in arrivals:
+            if m.get("welcome_banner", True):
+                self.dash_action("message", {
+                    "text": f"Welcome Home, {m.get('name', 'Friend')}!",
+                    "duration": 120,
+                    "priority": "info",
+                })
+        return arrivals
+
+    def start_presence_monitor(self):
+        def _loop():
+            time.sleep(3)
+            while not self._presence_stop.is_set():
+                try:
+                    self.poll_presence_once(ping_members=True)
+                except Exception:
+                    pass
+                self._presence_stop.wait(45)
+        threading.Thread(target=_loop, daemon=True).start()
+
+    def get_presence_status(self, client_ip="", arp_path="/proc/net/arp"):
+        roster = self._load_presence_roster()
+        arp = read_arp_table(arp_path)
+        clean_cip = sanitize_ip(client_ip.replace("::ffff:", "") if client_ip else "")
+        client_mac = ""
+        for d in arp:
+            if d["ip"] == clean_cip:
+                client_mac = d["mac"]
+                break
+
+        members_out = []
+        with self._presence_lock:
+            for m in roster:
+                mid = str(m.get("id") or m.get("mac") or m.get("ip"))
+                rt = self._presence_runtime.get(mid) or {}
+                home = bool(rt.get("home", False))
+                # Live check against current ARP if runtime hasn't polled yet
+                if not rt:
+                    mac = sanitize_mac(m.get("mac", ""))
+                    ip = sanitize_ip(m.get("ip", ""))
+                    home = any((mac and d["mac"] == mac and d["reachable"]) or (ip and d["ip"] == ip and d["reachable"]) for d in arp)
+                members_out.append({
+                    "id": mid,
+                    "name": m.get("name", "Member"),
+                    "mac": m.get("mac", ""),
+                    "ip": rt.get("ip") or m.get("ip", ""),
+                    "avatar": m.get("avatar", "H"),
+                    "home": home,
+                    "arrived_at": rt.get("arrived_at", ""),
+                    "welcome_banner": bool(m.get("welcome_banner", True)),
+                })
+            events = list(self._presence_events)[::-1]
+
+        return {
+            "members": members_out,
+            "home_count": sum(1 for x in members_out if x["home"]),
+            "client_ip": clean_cip,
+            "client_mac": client_mac,
+            "lan_devices": [d for d in arp if d["reachable"]][:20],
+            "events": events,
+        }
+
+    def add_presence_member(self, name, mac="", ip="", welcome_banner=True):
+        clean_name = re.sub(r"[^\w\s.-]", "", str(name or "").strip())[:24].strip()
+        clean_mac = sanitize_mac(mac)
+        clean_ip = sanitize_ip(ip)
+        if not clean_name:
+            return False, "Enter a name (e.g. Vicky)"
+        if not clean_mac and not clean_ip:
+            return False, "Provide a valid LAN IP or MAC address"
+        roster = self._load_presence_roster()
+        mid = clean_mac or clean_ip
+        roster = [m for m in roster if str(m.get("id")) != mid]
+        roster.append({
+            "id": mid,
+            "name": clean_name,
+            "mac": clean_mac,
+            "ip": clean_ip,
+            "avatar": clean_name[0].upper(),
+            "welcome_banner": bool(welcome_banner),
+        })
+        if not self._save_presence_roster(roster):
+            return False, "Could not save presence roster"
+        self.poll_presence_once(ping_members=False)
+        return True, f"Added {clean_name} to Who's Home board"
+
+    def remove_presence_member(self, mid):
+        target = str(mid or "").strip()
+        roster = self._load_presence_roster()
+        new_r = [m for m in roster if str(m.get("id")) != target]
+        if len(new_r) == len(roster):
+            return False, "Member not found"
+        self._save_presence_roster(new_r)
+        with self._presence_lock:
+            self._presence_runtime.pop(target, None)
+        return True, "Removed from Who's Home board"
+
+    def trigger_welcome_test(self, name="Vicky"):
+        clean_name = re.sub(r"[^\w\s.-]", "", str(name or "Vicky").strip())[:24] or "Vicky"
+        res, err = self.dash_action("message", {
+            "text": f"Welcome Home, {clean_name}!",
+            "duration": 45,
+            "priority": "info",
+        })
+        if res is None:
+            return False, f"Wall display error: {err}"
+        return True, f"Flashed 'Welcome Home, {clean_name}!' on wall display"
+
     def get_overview(self):
         sys_m = self.get_system_metrics()
         dash = self.dash_status()
@@ -1036,10 +1519,64 @@ HUB_HTML = r"""<!DOCTYPE html>
       </div>
 
       <div class="card">
+        <div class="card-hdr">
+          <div class="card-title">&#127897; AI Morning Anchor</div>
+          <span class="badge ok" id="ancProv">Free AI Ready</span>
+        </div>
+        <div id="ancText" style="font-size:0.88rem;line-height:1.55;color:#E2E8F0;background:#080D18;border:1px solid var(--border);border-radius:12px;padding:11px 13px;margin-bottom:10px;">
+          Tap <b>Generate &amp; Speak</b> for a 45-second spoken AI briefing of Thalavapalayam weather, upcoming festivals, top headlines &amp; server health.
+        </div>
+        <div class="btn-grid-4">
+          <button class="btn btn-green" id="btnAncSpeak" onclick="playAnchor(false)">&#9654; Speak</button>
+          <button class="btn btn-cyan" id="btnAncFresh" onclick="playAnchor(true)">&#128260; Fresh AI</button>
+          <button class="btn btn-amber" onclick="stopAnchorSpeech()">&#9209; Stop</button>
+          <button class="btn btn-purple" onclick="sendAnchorToWall()">&#128250; Wall</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title">&#127968; Who's Home Arrival Board</div>
+          <span class="badge ok" id="presBadge">0 home</span>
+        </div>
+        <div id="presMembers" class="btn-row" style="margin-bottom:10px;"><span style="font-size:0.82rem;color:var(--muted);">No family phones added yet — tap "+ Add This Phone" below!</span></div>
+        <div class="btn-grid-3" style="margin-bottom:8px;">
+          <button class="btn btn-cyan" onclick="openAddMyPhone()">+ Add This Phone</button>
+          <button class="btn" onclick="toggleLanPick()">Scan LAN Phones</button>
+          <button class="btn btn-amber" onclick="testWelcomeWall()">Test Welcome</button>
+        </div>
+        <div id="presAddBox" style="display:none;background:#080D18;border:1px solid var(--cyan);border-radius:12px;padding:10px;margin-bottom:8px;">
+          <div class="in-row">
+            <input type="text" id="prNameIn" placeholder="Name (e.g. Vicky)" />
+            <input type="text" id="prMacIn" placeholder="MAC (auto-filled)" />
+            <input type="text" id="prIpIn" placeholder="IP (auto-filled)" />
+            <button class="btn btn-green" onclick="submitPresenceAdd()">Save</button>
+            <button class="btn" onclick="document.getElementById('presAddBox').style.display='none'">Cancel</button>
+          </div>
+        </div>
+        <div id="presLanBox" style="display:none;" class="q-list"></div>
+        <div id="presEvents" style="font-size:0.76rem;color:var(--muted);margin-top:6px;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title">&#127756; 4K Projector Ambient Lounge</div>
+          <a class="mini-btn" href="/ambient" target="_blank">Open Fullscreen</a>
+        </div>
+        <div class="btn-grid-4">
+          <a class="btn btn-amber" href="/ambient?scene=fireplace" target="_blank">&#128293; Fireplace</a>
+          <a class="btn btn-cyan" href="/ambient?scene=rain" target="_blank">&#127783; Monsoon</a>
+          <a class="btn btn-purple" href="/ambient?scene=aurora" target="_blank">&#127756; Aurora</a>
+          <a class="btn btn-green" href="/ambient?scene=fireworks" target="_blank">&#127878; 2027 Sky</a>
+        </div>
+      </div>
+
+      <div class="card">
         <div class="card-hdr"><div class="card-title">All Server Apps</div><span class="badge">Direct Open</span></div>
         <div class="apps-grid">
           <a class="app-tile" id="appCinema" target="_blank"><span class="ic">&#127916;</span><span class="nm">Projector Cinema</span><span class="ds">4K Clarity Player (:8096)</span></a>
           <a class="app-tile" id="appRemote" target="_blank"><span class="ic">&#128241;</span><span class="nm">Cinema Remote</span><span class="ds">Phone Controller</span></a>
+          <a class="app-tile" href="/ambient" target="_blank"><span class="ic">&#127756;</span><span class="nm">4K Ambient Lounge</span><span class="ds">Fireplace, Rain &amp; Audio</span></a>
           <a class="app-tile" id="appFiles" target="_blank"><span class="ic">&#128193;</span><span class="nm">FileBrowser</span><span class="ds">Browse &amp; Upload (:8080)</span></a>
           <a class="app-tile" id="appCopy" target="_blank"><span class="ic">&#128228;</span><span class="nm">CopyParty</span><span class="ds">Fast File Drop (:3923)</span></a>
           <a class="app-tile" id="appAdg" target="_blank"><span class="ic">&#128737;</span><span class="nm">AdGuard Home</span><span class="ds">Strict DNS Blocker (:8081)</span></a>
@@ -1320,6 +1857,8 @@ HUB_HTML = r"""<!DOCTYPE html>
   let btDevsCache = [];
   let agQueriesCache = [];
   let svcListCache = [];
+  let anchorCache = null;
+  let presenceCache = { members: [], lan_devices: [], client_ip: "", client_mac: "" };
 
   function setLinks() {
     document.getElementById("appCinema").href = proto + "//" + host + ":8096/";
@@ -1708,8 +2247,618 @@ HUB_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  // ---------- AI Morning Anchor (v5.0) ----------
+  function speakText(txt) {
+    if (!("speechSynthesis" in window)) { showToast("Browser voice unavailable — read briefing above"); return; }
+    try {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(txt);
+      u.rate = 1.0;
+      u.pitch = 1.0;
+      const voices = window.speechSynthesis.getVoices() || [];
+      const pick = voices.find(v => /en-(IN|GB|US)/i.test(v.lang)) || voices[0];
+      if (pick) u.voice = pick;
+      u.onstart = () => { document.getElementById("btnAncSpeak").textContent = "🔊 Speaking..."; };
+      u.onend = () => { document.getElementById("btnAncSpeak").textContent = "▶ Speak"; };
+      u.onerror = () => { document.getElementById("btnAncSpeak").textContent = "▶ Speak"; };
+      window.speechSynthesis.speak(u);
+    } catch (e) { showToast("Speech error"); }
+  }
+  function stopAnchorSpeech() {
+    try { if ("speechSynthesis" in window) window.speechSynthesis.cancel(); } catch (e) {}
+    document.getElementById("btnAncSpeak").textContent = "▶ Speak";
+  }
+  async function playAnchor(forceFresh) {
+    const box = document.getElementById("ancText");
+    const btn = document.getElementById("btnAncFresh");
+    if (forceFresh || !anchorCache) {
+      btn.textContent = "Writing...";
+      box.textContent = "Gathering Thalavapalayam weather, festivals, headlines & asking Free AI Anchor...";
+      try {
+        const res = await apiPost("/api/anchor/briefing", { force: !!forceFresh });
+        anchorCache = res;
+        renderAnchor(res);
+        if (res.speech_text) speakText(res.speech_text);
+      } catch (e) {
+        box.textContent = "Could not generate briefing right now.";
+      } finally {
+        btn.textContent = "🔄 Fresh AI";
+      }
+    } else {
+      speakText(anchorCache.speech_text);
+    }
+  }
+  function renderAnchor(a) {
+    if (!a || !a.speech_text) return;
+    document.getElementById("ancProv").textContent = (a.provider || "AI") + " • " + (a.generated_at || "");
+    document.getElementById("ancText").textContent = a.speech_text;
+  }
+  function sendAnchorToWall() {
+    if (!anchorCache || !anchorCache.speech_text) { showToast("Generate a briefing first"); return; }
+    dashAct("message", { text: anchorCache.speech_text.slice(0, 150), duration: 90, priority: "info" });
+  }
+
+  // ---------- Who's Home Smart Arrival Board (v5.0) ----------
+  async function loadPresence() {
+    try {
+      const r = await fetch("/api/presence/status");
+      const p = await r.json();
+      presenceCache = p;
+      document.getElementById("presBadge").textContent = (p.home_count || 0) + " / " + (p.members || []).length + " home";
+      const mems = p.members || [];
+      document.getElementById("presMembers").innerHTML = mems.length
+        ? mems.map((m, i) =>
+            '<span class="badge ' + (m.home ? "ok" : "") + '" style="display:inline-flex;align-items:center;gap:6px;padding:6px 11px;font-size:0.82rem;">' +
+            '<span class="dot ' + (m.home ? "on" : "off") + '"></span>' +
+            '<b>' + esc(m.name) + '</b> ' + (m.home ? (m.arrived_at ? ("(" + esc(m.arrived_at) + ")") : "Home") : "Away") +
+            ' <button style="background:none;border:none;color:#FCA5A5;cursor:pointer;font-weight:800;margin-left:3px;" onclick="removePresenceIdx(' + i + ')">&times;</button></span>'
+          ).join("")
+        : '<span style="font-size:0.82rem;color:var(--muted);">No family phones added yet — tap "+ Add This Phone" below!</span>';
+
+      const devs = p.lan_devices || [];
+      document.getElementById("presLanBox").innerHTML = devs.map((d, i) =>
+        '<div class="q-item"><div class="q-dom alw"><b>' + esc(d.ip) + '</b> <span style="color:var(--muted);">' + esc(d.mac) + '</span></div>' +
+        '<button class="mini-btn" onclick="pickLanDeviceIdx(' + i + ')">Add</button></div>'
+      ).join("") || '<div style="font-size:0.8rem;color:var(--muted);">No active LAN devices in ARP yet.</div>';
+
+      const evs = p.events || [];
+      document.getElementById("presEvents").innerHTML = evs.length
+        ? ("Recent: " + evs.slice(0, 3).map(e => esc(e.name) + " " + esc(e.event) + " (" + esc(e.ts) + ")").join(" • "))
+        : "Auto-checks every 45s and flashes 'Welcome Home!' on your wall display on arrival.";
+    } catch (e) {}
+  }
+  function openAddMyPhone() {
+    document.getElementById("prNameIn").value = "";
+    document.getElementById("prMacIn").value = presenceCache.client_mac || "";
+    document.getElementById("prIpIn").value = presenceCache.client_ip || "";
+    document.getElementById("presAddBox").style.display = "block";
+    document.getElementById("prNameIn").focus();
+  }
+  function toggleLanPick() {
+    const b = document.getElementById("presLanBox");
+    b.style.display = (b.style.display === "none" ? "flex" : "none");
+  }
+  function pickLanDeviceIdx(i) {
+    const d = (presenceCache.lan_devices || [])[i];
+    if (!d) return;
+    document.getElementById("prNameIn").value = "";
+    document.getElementById("prMacIn").value = d.mac || "";
+    document.getElementById("prIpIn").value = d.ip || "";
+    document.getElementById("presAddBox").style.display = "block";
+    document.getElementById("prNameIn").focus();
+  }
+  async function submitPresenceAdd() {
+    const name = (document.getElementById("prNameIn").value || "").trim();
+    const mac = (document.getElementById("prMacIn").value || "").trim();
+    const ip = (document.getElementById("prIpIn").value || "").trim();
+    const res = await apiPost("/api/presence/add", { name: name, mac: mac, ip: ip, welcome_banner: true });
+    showToast(res.status || res.error || "Saved");
+    if (res.ok) document.getElementById("presAddBox").style.display = "none";
+    loadPresence();
+  }
+  async function removePresenceIdx(i) {
+    const m = (presenceCache.members || [])[i];
+    if (!m || !confirm("Remove " + m.name + " from Who's Home?")) return;
+    const res = await apiPost("/api/presence/remove", { id: m.id });
+    showToast(res.status || res.error || "Removed");
+    loadPresence();
+  }
+  async function testWelcomeWall() {
+    const first = (presenceCache.members && presenceCache.members[0]) ? presenceCache.members[0].name : "Vicky";
+    const res = await apiPost("/api/presence/test_welcome", { name: first });
+    showToast(res.status || res.error || "Sent");
+  }
+
   refreshAll(false);
-  setInterval(() => refreshAll(false), 8000);
+  loadPresence();
+  fetch("/api/anchor/latest").then(r => r.json()).then(a => { if (a && a.speech_text) { anchorCache = a; renderAnchor(a); } }).catch(() => {});
+  setInterval(() => { refreshAll(false); loadPresence(); }, 10000);
+</script>
+</body>
+</html>
+"""
+
+
+AMBIENT_LOUNGE_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>VickyHome 4K Ambient Lounge</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; color: #F8FAFC; user-select: none; }
+  #bgCanvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #clockPill {
+    position: fixed; top: 24px; right: 28px; z-index: 20;
+    background: rgba(5, 8, 18, 0.56); backdrop-filter: blur(10px);
+    border: 1px solid rgba(255,255,255,0.16); border-radius: 16px;
+    padding: 12px 20px; text-align: right; transition: opacity 0.3s;
+  }
+  #clockPill.hidden { opacity: 0; pointer-events: none; }
+  #clkTime { font-size: 2.3rem; font-weight: 800; letter-spacing: 0.03em; font-variant-numeric: tabular-nums; }
+  #clkSub { font-size: 0.9rem; color: #CBD5E1; margin-top: 2px; }
+  #hud {
+    position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 30;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px;
+    background: rgba(8, 12, 24, 0.84); backdrop-filter: blur(14px);
+    border: 1.5px solid rgba(56, 189, 248, 0.4); border-radius: 18px;
+    padding: 10px 14px; max-width: 95vw; transition: opacity 0.35s;
+  }
+  body.idle #hud { opacity: 0; pointer-events: none; }
+  body.idle { cursor: none; }
+  .abtn {
+    background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.18); color: #F8FAFC;
+    border-radius: 11px; padding: 8px 13px; font-size: 0.88rem; font-weight: 700; cursor: pointer;
+    text-decoration: none; white-space: nowrap;
+  }
+  .abtn:hover, .abtn:focus { border-color: #38BDF8; outline: none; }
+  .abtn.active { background: #0C4A6E; border-color: #38BDF8; color: #7DD3FC; }
+  .abtn.sound-on { background: #064E3B; border-color: #34D399; color: #A7F3D0; }
+  #volSl { width: 88px; accent-color: #38BDF8; cursor: pointer; }
+</style>
+</head>
+<body>
+  <canvas id="bgCanvas"></canvas>
+
+  <div id="clockPill">
+    <div id="clkTime">--:--</div>
+    <div id="clkSub">Thalavapalayam</div>
+  </div>
+
+  <div id="hud" onclick="event.stopPropagation()">
+    <button class="abtn" id="sc-fireplace" onclick="setScene('fireplace')">&#128293; Fireplace (1)</button>
+    <button class="abtn" id="sc-rain" onclick="setScene('rain')">&#127783; Monsoon (2)</button>
+    <button class="abtn" id="sc-aurora" onclick="setScene('aurora')">&#127756; Aurora (3)</button>
+    <button class="abtn" id="sc-fireworks" onclick="setScene('fireworks')">&#127878; 2027 Sky (4)</button>
+    <button class="abtn" id="btnSound" onclick="toggleSound()">&#128263; Sound OFF (M)</button>
+    <input type="range" id="volSl" min="5" max="100" value="55" oninput="setVol(this.value)" />
+    <button class="abtn" onclick="toggleClock()">Clock (C)</button>
+    <button class="abtn" onclick="dimWall()">Dim Wall</button>
+    <button class="abtn" onclick="toggleFull()">Full (F)</button>
+    <a class="abtn" href="/">Hub</a>
+  </div>
+
+<script>
+  const cv = document.getElementById("bgCanvas");
+  const ctx = cv.getContext("2d", { alpha: false });
+  const params = new URLSearchParams(window.location.search);
+  let scene = ["fireplace", "rain", "aurora", "fireworks"].includes(params.get("scene")) ? params.get("scene") : "fireplace";
+  let W = 1280, H = 720, tSec = 0, lastTs = performance.now();
+  let idleT = null, clockShown = true;
+
+  // Procedural state arrays (zero GC churn)
+  let embers = [], drops = [], streaks = [], stars = [], meteors = [], rockets = [], sparks = [];
+  let lightningAlpha = 0, nextLightning = 5.0;
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    W = Math.min(1920, Math.max(640, Math.round(window.innerWidth * dpr)));
+    H = Math.min(1080, Math.max(360, Math.round(window.innerHeight * dpr)));
+    cv.width = W; cv.height = H;
+    initParticles();
+  }
+  window.addEventListener("resize", resize);
+
+  function initParticles() {
+    embers = Array.from({length: 85}, () => ({
+      x: W * (0.2 + Math.random() * 0.6), y: H * (0.65 + Math.random() * 0.35),
+      vx: (Math.random() - 0.5) * 40, vy: -(35 + Math.random() * 95),
+      r: 1.5 + Math.random() * 3.5, life: Math.random(), maxL: 1.5 + Math.random() * 2.5
+    }));
+    streaks = Array.from({length: 140}, () => ({
+      x: Math.random() * W, y: Math.random() * H,
+      len: 18 + Math.random() * 32, spd: 520 + Math.random() * 440, a: 0.14 + Math.random() * 0.25
+    }));
+    drops = Array.from({length: 48}, () => ({
+      x: Math.random() * W, y: Math.random() * H,
+      r: 2 + Math.random() * 4.5, spd: 12 + Math.random() * 38
+    }));
+    stars = Array.from({length: 180}, () => ({
+      x: Math.random() * W, y: Math.random() * H * 0.85,
+      r: 0.7 + Math.random() * 1.9, ph: Math.random() * 6.28, sp: 1 + Math.random() * 2.5
+    }));
+    meteors = []; rockets = []; sparks = [];
+  }
+
+  // ---------- Real-Time Procedural WebAudio Soundscapes (ZERO MP3 files!) ----------
+  let ac = null, masterGain = null, soundOn = false, volume = 0.55;
+  let activeNodes = [], fxInterval = null;
+
+  function ensureAudio() {
+    if (!ac) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return false;
+      ac = new AC();
+      masterGain = ac.createGain();
+      masterGain.gain.value = volume;
+      masterGain.connect(ac.destination);
+    }
+    if (ac.state === "suspended") ac.resume().catch(() => {});
+    return true;
+  }
+
+  function stopSoundNodes() {
+    clearInterval(fxInterval); fxInterval = null;
+    activeNodes.forEach(n => { try { if (n.stop) n.stop(); n.disconnect(); } catch (e) {} });
+    activeNodes = [];
+  }
+
+  function makeNoiseBuffer(type) {
+    const len = ac.sampleRate * 3;
+    const buf = ac.createBuffer(2, len, ac.sampleRate);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = buf.getChannelData(ch);
+      let last = 0;
+      for (let i = 0; i < len; i++) {
+        const w = Math.random() * 2 - 1;
+        if (type === "brown") {
+          last = (last + 0.02 * w) / 1.02;
+          d[i] = last * 3.2;
+        } else {
+          last = last * 0.86 + w * 0.14;
+          d[i] = last * 1.8;
+        }
+      }
+    }
+    return buf;
+  }
+
+  function startSceneAudio() {
+    stopSoundNodes();
+    if (!soundOn || !ensureAudio()) return;
+
+    if (scene === "fireplace") {
+      // Warm firebox rumble + random wood crackle pops
+      const src = ac.createBufferSource();
+      src.buffer = makeNoiseBuffer("brown"); src.loop = true;
+      const lp = ac.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 260;
+      const g = ac.createGain(); g.gain.value = 0.55;
+      src.connect(lp); lp.connect(g); g.connect(masterGain); src.start();
+      activeNodes.push(src, lp, g);
+      fxInterval = setInterval(() => {
+        if (!soundOn || !ac || Math.random() > 0.55) return;
+        const o = ac.createOscillator(), cg = ac.createGain(), hp = ac.createBiquadFilter();
+        o.type = "triangle"; o.frequency.setValueAtTime(900 + Math.random() * 2600, ac.currentTime);
+        o.frequency.exponentialRampToValueAtTime(140, ac.currentTime + 0.035);
+        hp.type = "highpass"; hp.frequency.value = 600;
+        cg.gain.setValueAtTime(0.08 + Math.random() * 0.14, ac.currentTime);
+        cg.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + 0.04);
+        o.connect(hp); hp.connect(cg); cg.connect(masterGain);
+        o.start(); o.stop(ac.currentTime + 0.045);
+      }, 170);
+    } else if (scene === "rain") {
+      // Monsoon rain bed + gentle distant thunder
+      const src = ac.createBufferSource();
+      src.buffer = makeNoiseBuffer("pink"); src.loop = true;
+      const bp = ac.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = 1100; bp.Q.value = 0.55;
+      const g = ac.createGain(); g.gain.value = 0.48;
+      src.connect(bp); bp.connect(g); g.connect(masterGain); src.start();
+      activeNodes.push(src, bp, g);
+    } else if (scene === "aurora") {
+      // Deep space harmonic drone pad (C2, G2, D3, E3)
+      [65.41, 98.0, 146.83, 164.81].forEach((freq, idx) => {
+        const osc = ac.createOscillator(), lp = ac.createBiquadFilter(), g = ac.createGain();
+        osc.type = idx % 2 === 0 ? "sine" : "triangle";
+        osc.frequency.value = freq;
+        lp.type = "lowpass"; lp.frequency.value = 340;
+        g.gain.value = idx < 2 ? 0.14 : 0.07;
+        osc.connect(lp); lp.connect(g); g.connect(masterGain); osc.start();
+        activeNodes.push(osc, lp, g);
+      });
+    } else if (scene === "fireworks") {
+      // Gentle night breeze bed + soft firework burst thumps triggered on explosion
+      const src = ac.createBufferSource();
+      src.buffer = makeNoiseBuffer("brown"); src.loop = true;
+      const lp = ac.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 180;
+      const g = ac.createGain(); g.gain.value = 0.2;
+      src.connect(lp); lp.connect(g); g.connect(masterGain); src.start();
+      activeNodes.push(src, lp, g);
+    }
+  }
+
+  function playFireworkPop() {
+    if (!soundOn || !ac) return;
+    try {
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = "sine";
+      o.frequency.setValueAtTime(115 + Math.random() * 55, ac.currentTime);
+      o.frequency.exponentialRampToValueAtTime(28, ac.currentTime + 0.28);
+      g.gain.setValueAtTime(0.22, ac.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + 0.30);
+      o.connect(g); g.connect(masterGain);
+      o.start(); o.stop(ac.currentTime + 0.32);
+    } catch (e) {}
+  }
+
+  function playThunder() {
+    if (!soundOn || !ac) return;
+    try {
+      const src = ac.createBufferSource();
+      src.buffer = makeNoiseBuffer("brown");
+      const lp = ac.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 120;
+      const g = ac.createGain();
+      g.gain.setValueAtTime(0.01, ac.currentTime);
+      g.gain.linearRampToValueAtTime(0.45, ac.currentTime + 0.4);
+      g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + 2.6);
+      src.connect(lp); lp.connect(g); g.connect(masterGain);
+      src.start(); src.stop(ac.currentTime + 2.7);
+    } catch (e) {}
+  }
+
+  function toggleSound() {
+    soundOn = !soundOn;
+    const b = document.getElementById("btnSound");
+    b.textContent = soundOn ? "🔊 Sound ON (M)" : "🔇 Sound OFF (M)";
+    b.classList.toggle("sound-on", soundOn);
+    if (soundOn) startSceneAudio(); else stopSoundNodes();
+  }
+  function setVol(v) {
+    volume = Math.max(0.05, Math.min(1.0, Number(v) / 100.0));
+    if (masterGain && ac) masterGain.gain.setTargetAtTime(volume, ac.currentTime, 0.05);
+  }
+
+  // ---------- Scene Renderers ----------
+  function drawFireplace(dt) {
+    const bg = ctx.createRadialGradient(W * 0.5, H * 0.85, 20, W * 0.5, H * 0.65, W * 0.72);
+    bg.addColorStop(0, "#4A1805"); bg.addColorStop(0.45, "#1E0902"); bg.addColorStop(1, "#050201");
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+    // Organic flickering flame tongues (additive blending)
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    const baseY = H * 0.90;
+    for (let i = 0; i < 14; i++) {
+      const norm = (i / 13) - 0.5;
+      const cx = W * (0.5 + norm * 0.46) + Math.sin(tSec * (2.6 + i * 0.25) + i) * 18;
+      const fh = H * (0.28 + 0.26 * (1 - Math.abs(norm) * 1.4) + 0.08 * Math.sin(tSec * (4.1 + i * 0.3)));
+      const fw = W * (0.065 + 0.03 * Math.cos(tSec * 3.1 + i));
+      const g = ctx.createRadialGradient(cx, baseY - fh * 0.22, fw * 0.1, cx, baseY - fh * 0.45, fh);
+      g.addColorStop(0, "rgba(255, 245, 180, 0.65)");
+      g.addColorStop(0.32, "rgba(255, 145, 20, 0.45)");
+      g.addColorStop(0.7, "rgba(210, 45, 5, 0.20)");
+      g.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.ellipse(cx, baseY - fh * 0.35, fw, fh * 0.65, Math.sin(tSec * 2 + i) * 0.12, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Glowing embers & rising sparks
+    for (const e of embers) {
+      e.x += (e.vx + Math.sin(tSec * 3 + e.y * 0.02) * 24) * dt;
+      e.y += e.vy * dt;
+      e.life += dt;
+      if (e.life > e.maxL || e.y < H * 0.05) {
+        e.x = W * (0.24 + Math.random() * 0.52); e.y = H * (0.84 + Math.random() * 0.12);
+        e.vx = (Math.random() - 0.5) * 45; e.vy = -(40 + Math.random() * 105);
+        e.life = 0; e.maxL = 1.4 + Math.random() * 2.4;
+      }
+      const alpha = Math.max(0, 1 - e.life / e.maxL);
+      ctx.fillStyle = `rgba(255, ${180 + Math.floor(alpha * 70)}, 70, ${alpha * 0.85})`;
+      ctx.beginPath(); ctx.arc(e.x, e.y, e.r * (0.4 + alpha * 0.6), 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+
+    // Dark charred hearth logs silhouette at bottom
+    ctx.fillStyle = "#0D0502";
+    ctx.beginPath();
+    ctx.ellipse(W * 0.5, H * 0.96, W * 0.34, H * 0.065, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawRain(dt) {
+    nextLightning -= dt;
+    if (nextLightning <= 0) {
+      lightningAlpha = 0.42;
+      nextLightning = 7 + Math.random() * 11;
+      playThunder();
+    }
+    lightningAlpha = Math.max(0, lightningAlpha - dt * 1.4);
+
+    const bg = ctx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, "#040A17"); bg.addColorStop(0.55, "#0B192E"); bg.addColorStop(1, "#050B14");
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+    if (lightningAlpha > 0.01) {
+      ctx.fillStyle = `rgba(186, 230, 253, ${lightningAlpha})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    // Soft distant monsoon bokeh city lights
+    for (let i = 0; i < 8; i++) {
+      const bx = W * (0.1 + i * 0.115), by = H * (0.68 + Math.sin(i * 2.1) * 0.09);
+      const rg = ctx.createRadialGradient(bx, by, 2, bx, by, W * 0.045);
+      rg.addColorStop(0, i % 2 === 0 ? "rgba(251, 191, 36, 0.16)" : "rgba(56, 189, 248, 0.14)");
+      rg.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = rg; ctx.fillRect(bx - W * 0.05, by - W * 0.05, W * 0.1, W * 0.1);
+    }
+
+    // Diagonal wind-driven monsoon rain streaks
+    ctx.lineWidth = 1.4;
+    for (const s of streaks) {
+      s.x -= s.spd * 0.14 * dt; s.y += s.spd * dt;
+      if (s.y > H + 30) { s.y = -30; s.x = Math.random() * (W + 150); }
+      ctx.strokeStyle = `rgba(186, 230, 253, ${s.a})`;
+      ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.x + s.len * 0.14, s.y - s.len); ctx.stroke();
+    }
+
+    // Glistening glass window raindrops
+    for (const d of drops) {
+      d.y += d.spd * dt;
+      d.x += Math.sin(tSec + d.y * 0.02) * 3 * dt;
+      if (d.y > H + 10) { d.y = -10; d.x = Math.random() * W; }
+      ctx.fillStyle = "rgba(224, 242, 254, 0.28)";
+      ctx.beginPath(); ctx.ellipse(d.x, d.y, d.r * 0.8, d.r * 1.3, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "rgba(255, 255, 255, 0.65)";
+      ctx.beginPath(); ctx.arc(d.x - d.r * 0.25, d.y - d.r * 0.35, d.r * 0.25, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  function drawAurora(dt) {
+    const bg = ctx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, "#020612"); bg.addColorStop(0.65, "#061529"); bg.addColorStop(1, "#030712");
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+    // Twinkling stars
+    for (const st of stars) {
+      const a = 0.35 + 0.65 * Math.abs(Math.sin(tSec * st.sp + st.ph));
+      ctx.fillStyle = `rgba(241, 245, 249, ${a})`;
+      ctx.beginPath(); ctx.arc(st.x, st.y, st.r, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // Flowing Northern Lights ribbons
+    ctx.save();
+    ctx.globalCompositeOperation = "lighter";
+    const bands = [
+      { col1: "rgba(16, 185, 129, 0.30)", col2: "rgba(56, 189, 248, 0.0)", yBase: H * 0.34, amp: 55, freq: 0.0024, spd: 0.55 },
+      { col1: "rgba(56, 189, 248, 0.24)", col2: "rgba(139, 92, 246, 0.0)", yBase: H * 0.42, amp: 70, freq: 0.0018, spd: -0.42 },
+      { col1: "rgba(168, 85, 247, 0.20)", col2: "rgba(16, 185, 129, 0.0)", yBase: H * 0.28, amp: 45, freq: 0.0031, spd: 0.35 }
+    ];
+    for (const b of bands) {
+      for (let x = 0; x <= W; x += 18) {
+        const y = b.yBase + Math.sin(x * b.freq + tSec * b.spd) * b.amp + Math.cos(x * b.freq * 0.5 - tSec * 0.4) * 28;
+        const hCol = H * 0.28 + Math.sin(x * 0.004 + tSec) * 45;
+        const g = ctx.createLinearGradient(x, y - hCol * 0.4, x, y + hCol);
+        g.addColorStop(0, "rgba(0,0,0,0)"); g.addColorStop(0.35, b.col1); g.addColorStop(1, b.col2);
+        ctx.fillStyle = g; ctx.fillRect(x, y - hCol * 0.4, 20, hCol * 1.4);
+      }
+    }
+
+    // Occasional shooting star
+    if (Math.random() < 0.012 && meteors.length < 2) {
+      meteors.push({ x: Math.random() * W * 0.8, y: Math.random() * H * 0.35, vx: 520, vy: 210, life: 0.65 });
+    }
+    meteors = meteors.filter(m => {
+      m.x += m.vx * dt; m.y += m.vy * dt; m.life -= dt;
+      ctx.strokeStyle = `rgba(255,255,255,${Math.max(0, m.life * 1.4)})`;
+      ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(m.x, m.y); ctx.lineTo(m.x - 65, m.y - 26); ctx.stroke();
+      return m.life > 0;
+    });
+    ctx.restore();
+  }
+
+  function drawFireworks(dt) {
+    ctx.fillStyle = "rgba(4, 7, 20, 0.22)";
+    ctx.fillRect(0, 0, W, H);
+    const cols = ["#FACC15", "#38BDF8", "#F472B6", "#34D399", "#FB923C", "#E879F9"];
+
+    if (rockets.length < 4 && Math.random() < 0.045) {
+      rockets.push({
+        x: W * (0.12 + Math.random() * 0.76), y: H,
+        ty: H * (0.14 + Math.random() * 0.42),
+        vy: -(480 + Math.random() * 240),
+        col: cols[Math.floor(Math.random() * cols.length)]
+      });
+    }
+    rockets = rockets.filter(r => {
+      r.y += r.vy * dt;
+      ctx.strokeStyle = r.col; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.moveTo(r.x, r.y); ctx.lineTo(r.x, r.y + 18); ctx.stroke();
+      if (r.y <= r.ty) {
+        playFireworkPop();
+        const c2 = cols[Math.floor(Math.random() * cols.length)];
+        for (let i = 0; i < 42; i++) {
+          const ang = (Math.PI * 2 * i) / 42 + (Math.random() - 0.5) * 0.12;
+          const sp = 75 + Math.random() * 210;
+          sparks.push({ x: r.x, y: r.y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp, col: i % 2 ? r.col : c2, life: 1.1 + Math.random() * 0.7, maxL: 1.8 });
+        }
+        return false;
+      }
+      return true;
+    });
+    sparks = sparks.filter(p => {
+      p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 120 * dt; p.vx *= 0.985; p.life -= dt;
+      const a = Math.max(0, p.life / p.maxL);
+      ctx.globalAlpha = a; ctx.fillStyle = p.col;
+      ctx.beginPath(); ctx.arc(p.x, p.y, 2.5, 0, Math.PI * 2); ctx.fill();
+      ctx.globalAlpha = 1;
+      return p.life > 0;
+    });
+  }
+
+  function loop(now) {
+    const dt = Math.min(0.05, (now - lastTs) / 1000);
+    lastTs = now; tSec += dt;
+    if (scene === "fireplace") drawFireplace(dt);
+    else if (scene === "rain") drawRain(dt);
+    else if (scene === "aurora") drawAurora(dt);
+    else drawFireworks(dt);
+    requestAnimationFrame(loop);
+  }
+
+  function setScene(s) {
+    scene = s;
+    document.querySelectorAll(".abtn[id^='sc-']").forEach(b => b.classList.toggle("active", b.id === "sc-" + s));
+    ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
+    if (soundOn) startSceneAudio();
+    wakeHud();
+  }
+  function toggleClock() { clockShown = !clockShown; document.getElementById("clockPill").classList.toggle("hidden", !clockShown); }
+  function toggleFull() {
+    if (!document.fullscreenElement) (document.documentElement.requestFullscreen || (() => {})).call(document.documentElement);
+    else if (document.exitFullscreen) document.exitFullscreen();
+  }
+  function dimWall() {
+    fetch("/api/cinema/cmd", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ action: "cinema_mode", payload: {} }) }).catch(() => {});
+  }
+  function wakeHud() {
+    document.body.classList.remove("idle");
+    clearTimeout(idleT);
+    idleT = setTimeout(() => document.body.classList.add("idle"), 4200);
+  }
+  function tickClock() {
+    const d = new Date();
+    document.getElementById("clkTime").textContent = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+  function loadWeather() {
+    fetch("/api/overview").then(r => r.json()).then(o => {
+      const t = o.dashboard && o.dashboard.weather && o.dashboard.weather.temp;
+      const c = o.dashboard && o.dashboard.weather && (o.dashboard.weather.cond || o.dashboard.weather.condition || "");
+      if (t) document.getElementById("clkSub").textContent = "Thalavapalayam • " + t + (c ? (" " + c) : "");
+    }).catch(() => {});
+  }
+
+  document.addEventListener("mousemove", wakeHud);
+  document.addEventListener("click", wakeHud);
+  document.addEventListener("keydown", e => {
+    wakeHud();
+    if (e.key === "1") setScene("fireplace");
+    else if (e.key === "2") setScene("rain");
+    else if (e.key === "3") setScene("aurora");
+    else if (e.key === "4") setScene("fireworks");
+    else if (e.key.toLowerCase() === "m") toggleSound();
+    else if (e.key.toLowerCase() === "c") toggleClock();
+    else if (e.key.toLowerCase() === "f") toggleFull();
+    else if (e.key === "Escape") window.location.href = "/";
+  });
+
+  resize();
+  setScene(scene);
+  tickClock(); loadWeather();
+  setInterval(tickClock, 15000);
+  setInterval(loadWeather, 300000);
+  requestAnimationFrame(loop);
 </script>
 </body>
 </html>
@@ -1760,6 +2909,9 @@ def make_hub_handler(backend):
                 html = HUB_HTML.replace("__VERSION__", HUB_VERSION).encode("utf-8")
                 self._send_bytes(html, "text/html; charset=utf-8")
                 return
+            if path in ("/ambient", "/ambient/"):
+                self._send_bytes(AMBIENT_LOUNGE_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                return
             if path == "/manifest.json":
                 self._send_bytes(MANIFEST_JSON.encode("utf-8"), "application/manifest+json; charset=utf-8", cache="public, max-age=3600")
                 return
@@ -1780,6 +2932,15 @@ def make_hub_handler(backend):
                 return
             if path == "/api/bt/status":
                 self._send_json(backend.bt_status())
+                return
+            if path == "/api/anchor/latest":
+                with backend._anchor_lock:
+                    cached = backend._anchor_cache or {}
+                self._send_json(cached)
+                return
+            if path == "/api/presence/status":
+                cip = self.client_address[0] if self.client_address else ""
+                self._send_json(backend.get_presence_status(client_ip=cip))
                 return
             self._send_json({"error": "Not found"}, status=404)
 
@@ -1853,6 +3014,26 @@ def make_hub_handler(backend):
                 ok, msg = backend.bt_action(data.get("mac", ""), data.get("action", ""))
                 self._send_json({"ok": ok, "status": msg}, status=200 if ok else 400)
                 return
+            if path == "/api/anchor/briefing":
+                self._send_json(backend.generate_morning_briefing(force=bool(data.get("force", False))))
+                return
+            if path == "/api/presence/add":
+                ok, msg = backend.add_presence_member(
+                    data.get("name", ""),
+                    mac=data.get("mac", ""),
+                    ip=data.get("ip", ""),
+                    welcome_banner=bool(data.get("welcome_banner", True)),
+                )
+                self._send_json({"ok": ok, "status": msg}, status=200 if ok else 400)
+                return
+            if path == "/api/presence/remove":
+                ok, msg = backend.remove_presence_member(data.get("id", ""))
+                self._send_json({"ok": ok, "status": msg}, status=200 if ok else 400)
+                return
+            if path == "/api/presence/test_welcome":
+                ok, msg = backend.trigger_welcome_test(data.get("name", "Vicky"))
+                self._send_json({"ok": ok, "status": msg}, status=200 if ok else 502)
+                return
             self._send_json({"error": "Not found"}, status=404)
 
     return HubHandler
@@ -1863,6 +3044,7 @@ def main():
     host = cfg.get("HOST", "0.0.0.0")
     port = int(cfg.get("PORT", "80"))
     backend = HubBackend(cfg)
+    backend.start_presence_monitor()
     handler_cls = make_hub_handler(backend)
     try:
         server = _ThreadingHubServer((host, port), handler_cls)
