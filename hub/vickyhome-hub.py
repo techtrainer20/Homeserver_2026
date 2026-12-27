@@ -179,6 +179,34 @@ def read_arp_table(arp_path="/proc/net/arp"):
     return devices
 
 
+def read_ip_neigh_states():
+    """Read Linux neighbor states (REACHABLE/STALE/DELAY/PROBE/FAILED/INCOMPLETE)."""
+    by_ip = {}
+    rc, out, _ = run_cmd(["ip", "-4", "neigh", "show"], timeout=3)
+    if rc != 0 or not out:
+        return by_ip
+    for line in out.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        ip = sanitize_ip(parts[0])
+        if not ip:
+            continue
+        dev = ""
+        mac = ""
+        if "dev" in parts:
+            idx = parts.index("dev")
+            if idx + 1 < len(parts):
+                dev = parts[idx + 1]
+        if "lladdr" in parts:
+            idx = parts.index("lladdr")
+            if idx + 1 < len(parts):
+                mac = sanitize_mac(parts[idx + 1])
+        state = parts[-1].upper()
+        by_ip[ip] = {"ip": ip, "mac": mac, "dev": dev, "state": state}
+    return by_ip
+
+
 def run_cmd(cmd, timeout=8):
     try:
         p = subprocess.run(
@@ -1341,23 +1369,60 @@ class HubBackend:
         sett = self._load_presence_settings()
         grace_sec = max(30, min(1800, int(sett.get("away_grace_sec", 180) or 180)))
 
+        arp_pre = read_arp_table(arp_path)
+        arp_ip_by_mac = {d["mac"]: d["ip"] for d in arp_pre if d.get("mac") and d.get("ip")}
+
         ping_ok_ips = set()
+        probed_ips = set()
+        neigh_states = {}
         if ping_members and roster:
             ping_ips = []
             with self._presence_lock:
                 for m in roster:
                     mid = str(m.get("id") or m.get("mac") or m.get("ip"))
+                    mac = sanitize_mac(m.get("mac", ""))
                     rt_ip = sanitize_ip((self._presence_runtime.get(mid) or {}).get("ip", ""))
                     cfg_ip = sanitize_ip(m.get("ip", ""))
-                    for cand_ip in (rt_ip, cfg_ip):
+                    arp_ip = sanitize_ip(arp_ip_by_mac.get(mac, ""))
+                    for cand_ip in (rt_ip, arp_ip, cfg_ip):
                         if cand_ip and cand_ip not in ping_ips:
                             ping_ips.append(cand_ip)
             for ip in ping_ips:
+                probed_ips.add(ip)
                 rc, _, _ = run_cmd(["ping", "-c", "1", "-W", "1", ip], timeout=2)
                 if rc == 0:
                     ping_ok_ips.add(ip)
 
+            if arp_path == "/proc/net/arp":
+                neigh_pre = read_ip_neigh_states()
+                reprobe_ips = []
+                for ip in ping_ips:
+                    if ip in ping_ok_ips:
+                        continue
+                    ne = neigh_pre.get(ip)
+                    if ne and ne.get("state") in ("STALE", "DELAY") and ne.get("dev"):
+                        if os.geteuid() == 0:
+                            run_cmd(["ip", "neigh", "del", ip, "dev", ne["dev"]], timeout=2)
+                        reprobe_ips.append(ip)
+                for ip in reprobe_ips:
+                    rc2, _, _ = run_cmd(["ping", "-c", "1", "-W", "1", ip], timeout=2)
+                    if rc2 == 0:
+                        ping_ok_ips.add(ip)
+                neigh_states = read_ip_neigh_states()
+
         arp = read_arp_table(arp_path)
+        if arp_path == "/proc/net/arp" and ping_members and neigh_states:
+            for d in arp:
+                dip = d["ip"]
+                if dip in ping_ok_ips:
+                    d["reachable"] = True
+                elif dip in neigh_states:
+                    nst = neigh_states[dip]["state"]
+                    if nst in ("FAILED", "INCOMPLETE"):
+                        d["reachable"] = False
+                    elif dip in probed_ips and nst != "REACHABLE":
+                        d["reachable"] = False
+
         by_mac = {d["mac"]: d for d in arp}
         by_ip = {d["ip"]: d for d in arp}
         now_ts = time.time()
@@ -1516,6 +1581,7 @@ class HubBackend:
     def get_presence_status(self, client_ip="", arp_path="/proc/net/arp"):
         roster = self._load_presence_roster()
         sett = self._load_presence_settings()
+        grace_sec = max(30, min(1800, int(sett.get("away_grace_sec", 180) or 180)))
         arp = read_arp_table(arp_path)
         clean_cip = sanitize_ip(client_ip.replace("::ffff:", "") if client_ip else "")
         client_mac = ""
@@ -1524,6 +1590,7 @@ class HubBackend:
                 client_mac = d["mac"]
                 break
 
+        now_ts = time.time()
         members_out = []
         with self._presence_lock:
             for m in roster:
@@ -1535,6 +1602,11 @@ class HubBackend:
                     mac = sanitize_mac(m.get("mac", ""))
                     ip = sanitize_ip(m.get("ip", ""))
                     home = any((mac and d["mac"] == mac and d["reachable"]) or (ip and d["ip"] == ip and d["reachable"]) for d in arp)
+                away_in = None
+                if home and rt.get("last_seen", 0) > 0:
+                    missed = now_ts - float(rt["last_seen"])
+                    if missed >= 50:
+                        away_in = max(0, int(round(grace_sec - missed)))
                 members_out.append({
                     "id": mid,
                     "name": m.get("name", "Member"),
@@ -1543,6 +1615,7 @@ class HubBackend:
                     "avatar": m.get("avatar", "H"),
                     "home": home,
                     "arrived_at": rt.get("arrived_at", ""),
+                    "away_in_sec": away_in,
                     "welcome_banner": bool(m.get("welcome_banner", True)),
                 })
             events = list(self._presence_events)[::-1]
@@ -1958,8 +2031,9 @@ HUB_HTML = r"""<!DOCTYPE html>
           <button class="btn" onclick="toggleLanPick()">Scan LAN Phones</button>
           <button class="btn btn-amber" onclick="testWelcomeWall()">Test Welcome</button>
         </div>
-        <div class="btn-grid-3" style="margin-bottom:8px;">
+        <div class="btn-grid-4" style="margin-bottom:8px;">
           <button class="btn btn-green" id="btnAutoSec" onclick="toggleAutoSecurity()">Auto-Arm: ON</button>
+          <button class="btn" id="btnGraceSec" onclick="cycleGraceDelay()">Grace: 3m</button>
           <button class="btn btn-red" onclick="manualSecuritySet(true)">Arm Security</button>
           <button class="btn" onclick="manualSecuritySet(false)">Disarm Security</button>
         </div>
@@ -2836,12 +2910,15 @@ HUB_HTML = r"""<!DOCTYPE html>
       document.getElementById("presBadge").textContent = (p.home_count || 0) + " / " + (p.members || []).length + " home";
       const mems = p.members || [];
       document.getElementById("presMembers").innerHTML = mems.length
-        ? mems.map((m, i) =>
-            '<span class="badge ' + (m.home ? "ok" : "") + '" style="display:inline-flex;align-items:center;gap:6px;padding:6px 11px;font-size:0.82rem;">' +
-            '<span class="dot ' + (m.home ? "on" : "off") + '"></span>' +
-            '<b>' + esc(m.name) + '</b> ' + (m.home ? (m.arrived_at ? ("(" + esc(m.arrived_at) + ")") : "Home") : "Away") +
-            ' <button style="background:none;border:none;color:#FCA5A5;cursor:pointer;font-weight:800;margin-left:3px;" onclick="removePresenceIdx(' + i + ')">&times;</button></span>'
-          ).join("")
+        ? mems.map((m, i) => {
+            const sub = m.home
+              ? (m.away_in_sec != null ? ("(away in " + m.away_in_sec + "s)") : (m.arrived_at ? ("(" + esc(m.arrived_at) + ")") : "Home"))
+              : "Away";
+            return '<span class="badge ' + (m.home ? "ok" : "") + '" style="display:inline-flex;align-items:center;gap:6px;padding:6px 11px;font-size:0.82rem;">' +
+              '<span class="dot ' + (m.home ? "on" : "off") + '"></span>' +
+              '<b>' + esc(m.name) + '</b> ' + sub +
+              ' <button style="background:none;border:none;color:#FCA5A5;cursor:pointer;font-weight:800;margin-left:3px;" onclick="removePresenceIdx(' + i + ')">&times;</button></span>';
+          }).join("")
         : '<span style="font-size:0.82rem;color:var(--muted);">No family phones added yet — tap "+ Add This Phone" below!</span>';
 
       const devs = p.lan_devices || [];
@@ -2865,12 +2942,15 @@ HUB_HTML = r"""<!DOCTYPE html>
       }
 
       const autoOn = (sett.auto_arm_away !== false);
+      const graceSec = Number(sett.away_grace_sec || 180);
       const btnAuto = document.getElementById("btnAutoSec");
       btnAuto.textContent = "Auto-Arm: " + (autoOn ? "ON" : "OFF");
       btnAuto.className = "btn " + (autoOn ? "btn-green" : "");
+      const btnGrace = document.getElementById("btnGraceSec");
+      if (btnGrace) btnGrace.textContent = "Grace: " + (graceSec >= 60 ? Math.round(graceSec / 60) + "m" : graceSec + "s");
 
       const secParts = [];
-      secParts.push(autoOn ? "Auto-arms when everyone leaves home & disarms on arrival" : "Auto-arm on leave is DISABLED");
+      secParts.push(autoOn ? ("Auto-arms " + Math.round(graceSec / 60) + "m after everyone leaves & disarms on arrival") : "Auto-arm on leave is DISABLED");
       if (sec.reachable === false) secParts.push("Security API offline (check vickyhome-telegram-bot)");
       else if (sec.connected === false) secParts.push("USB security webcam disconnected");
       if (p.auto_security_note) secParts.push(p.auto_security_note);
@@ -2881,6 +2961,13 @@ HUB_HTML = r"""<!DOCTYPE html>
         ? ("Recent: " + evs.slice(0, 3).map(e => esc(e.name) + " " + esc(e.event) + " (" + esc(e.ts) + ")").join(" • "))
         : "Auto-checks every 45s and flashes 'Welcome Home!' on your wall display on arrival.";
     } catch (e) {}
+  }
+  async function cycleGraceDelay() {
+    const cur = Number((presenceCache.settings || {}).away_grace_sec || 180);
+    const next = cur <= 60 ? 120 : (cur <= 120 ? 180 : 60);
+    const res = await apiPost("/api/presence/settings", { away_grace_sec: next });
+    showToast("Away grace set to " + Math.round(next / 60) + " min");
+    loadPresence();
   }
   async function toggleAutoSecurity() {
     const cur = ((presenceCache.settings || {}).auto_arm_away !== false);

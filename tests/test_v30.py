@@ -890,6 +890,20 @@ class TestFullStackV19(unittest.TestCase):
             self.assertIn("ENABLED", on_reply)
             backend.poll_presence_once(arp_path=str(arp_f), ping_members=False)
             self.assertTrue(fake_mon.armed)
+
+            # 8. Test custom away_grace_sec=60 and away_in_sec countdown while disconnecting
+            c_gr, _, b_gr = self._req("/api/presence/settings", method="POST", body={"away_grace_sec": 60}, base=hub_url, token=None)
+            self.assertEqual(c_gr, 200)
+            self.assertEqual(json.loads(b_gr.decode("utf-8"))["settings"]["away_grace_sec"], 60)
+
+            arp_f.write_text(arp_home, encoding="utf-8")
+            backend.poll_presence_once(arp_path=str(arp_f), ping_members=False)
+            backend._presence_runtime["11:22:33:44:55:66"]["last_seen"] = time.time() - 55
+            c_ps2, _, b_ps2 = self._req("/api/presence/status", base=hub_url, token=None)
+            self.assertEqual(c_ps2, 200)
+            m0 = json.loads(b_ps2.decode("utf-8"))["members"][0]
+            self.assertIsNotNone(m0["away_in_sec"])
+            self.assertLessEqual(m0["away_in_sec"], 10)
         finally:
             hub_srv.shutdown()
             hub_srv.server_close()
