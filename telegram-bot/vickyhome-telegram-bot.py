@@ -7,11 +7,14 @@ import base64
 from collections import Counter, deque
 import datetime
 import glob
+import hmac
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import math
 import os
 import re
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -120,6 +123,7 @@ BOT_COMMANDS = [
     {"command": "ai", "description": "Ask Gemini AI (or just send plain text)"},
     {"command": "security_on", "description": "Arm USB webcam motion & person security"},
     {"command": "security_off", "description": "Disarm USB webcam security monitoring"},
+    {"command": "security_auto", "description": "Enable/disable auto security arm when leaving home"},
     {"command": "security_status", "description": "Check security camera status & recent log"},
     {"command": "snapshot", "description": "Instant photo from security USB webcam"},
     {"command": "snap", "description": "Take a live photo from built-in camera"},
@@ -905,6 +909,24 @@ class SecurityMonitor:
                     pass
             self._cam_lock.release()
 
+    def get_status_dict(self, cfg):
+        pref = cfg.get("SECURITY_DEVICE", DEFAULT_SECURITY_DEVICE)
+        resolved, _ = resolve_v4l_device(pref, "/dev/video0")
+        armed = self.is_armed()
+        with SECURITY_STATE_LOCK:
+            st = _atomic_json_read(SECURITY_STATE_PATH, {})
+        return {
+            "ok": True,
+            "armed": armed,
+            "connected": bool(resolved),
+            "device": resolved or pref,
+            "session_events": int(self._session_events) if armed else 0,
+            "total_events": int(st.get("total_events", 0) or 0),
+            "person_events": int(st.get("person_events", 0) or 0),
+            "motion_events": int(st.get("motion_events", 0) or 0),
+            "last_event": st.get("last_event"),
+        }
+
     def status_text(self, cfg):
         pref = cfg.get("SECURITY_DEVICE", DEFAULT_SECURITY_DEVICE)
         resolved, _ = resolve_v4l_device(pref, "/dev/video0")
@@ -943,7 +965,7 @@ class SecurityMonitor:
             for ev in reversed(recent):
                 lines.append(f"- {ev.get('ts', '?')} | {ev.get('type', '?')} | {ev.get('detail', '')}")
         lines.append("")
-        lines.append("Commands: /security_on | /security_off | /snapshot | /snap")
+        lines.append("Commands: /security_on | /security_off | /security_auto | /snapshot | /snap")
         return "\n".join(lines)
 
     def _finalize_and_send_clip(self, recorder, token, chat_id, caption, target_dur):
@@ -1180,6 +1202,7 @@ def cmd_help(_cfg):
         "Security Camera (External USB HD Webcam):\n"
         "/security_on (or send 'security') - Arm motion & person detection\n"
         "/security_off - Disarm monitoring & turn camera off\n"
+        "/security_auto <on|off> - Auto-arm when everyone leaves home\n"
         "/security_status - Check armed status, cooldown & event log\n"
         "/snapshot - Capture instant photo from security webcam\n\n"
         "System, Sky & Photos:\n"
@@ -1681,6 +1704,205 @@ def security_schedule_worker(cfg, token, chat_id):
         except Exception as e:
             _log_throttled("sec_sched", f"[security schedule error] {e}", min_interval=300)
         time.sleep(60)
+
+
+DEFAULT_SEC_API_PORT = 8766
+
+
+class _ThreadingSecServer(socketserver.ThreadingMixIn, HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _safe_notify(token, chat_id, text):
+    if not token or not chat_id:
+        return
+    try:
+        send_message(token, chat_id, text)
+    except Exception as e:
+        print(f"[sec notify error] {e}", file=sys.stderr, flush=True)
+
+
+def make_security_api_handler(cfg, token, chat_id, monitor=None):
+    mon = monitor or SECURITY_MONITOR
+    expected = (cfg.get("SEC_API_TOKEN") or cfg.get("DASH_TOKEN") or "").strip()
+
+    class SecurityApiHandler(BaseHTTPRequestHandler):
+        def setup(self):
+            self.request.settimeout(15.0)
+            super().setup()
+
+        def log_message(self, format, *args):
+            pass
+
+        def _authorized(self):
+            if not expected:
+                return True
+            hdr_tok = (self.headers.get("X-Sec-Token") or self.headers.get("X-Dash-Token") or "").strip()
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            q_tok = (q.get("token") or [""])[0].strip()
+            cand = hdr_tok or q_tok
+            return bool(cand) and hmac.compare_digest(cand, expected)
+
+        def _send_json(self, obj, status=200):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if not self._authorized():
+                self._send_json({"ok": False, "error": "Unauthorized"}, status=403)
+                return
+            path = urllib.parse.urlparse(self.path).path
+            if path == "/api/security/status":
+                self._send_json(mon.get_status_dict(cfg))
+                return
+            self._send_json({"ok": False, "error": "Not found"}, status=404)
+
+        def do_POST(self):
+            if not self._authorized():
+                self._send_json({"ok": False, "error": "Unauthorized"}, status=403)
+                return
+            path = urllib.parse.urlparse(self.path).path
+            clen = min(16384, max(0, int(self.headers.get("Content-Length", 0))))
+            raw = self.rfile.read(clen) if clen else b""
+            data = {}
+            if raw:
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    data = {}
+            reason = str(data.get("reason") or "hub").strip()
+            who = str(data.get("who") or "").strip()
+
+            if path == "/api/security/arm":
+                was_armed = mon.is_armed()
+                ok, msg = mon.arm(cfg, token, chat_id)
+                if ok and not was_armed:
+                    if reason == "auto_away":
+                        who_lbl = f" ({who})" if who else ""
+                        threading.Thread(
+                            target=_safe_notify,
+                            args=(token, chat_id, f"[Auto Security] Everyone left home{who_lbl} — Security Mode ENABLED.\n\n{msg}"),
+                            daemon=True,
+                        ).start()
+                    elif reason == "hub":
+                        threading.Thread(
+                            target=_safe_notify,
+                            args=(token, chat_id, f"[VickyHome Hub] Security Mode ENABLED.\n\n{msg}"),
+                            daemon=True,
+                        ).start()
+                elif not ok and reason == "auto_away":
+                    threading.Thread(
+                        target=_safe_notify,
+                        args=(token, chat_id, f"[Auto Security] Everyone left home, but auto-arm failed:\n{msg}"),
+                        daemon=True,
+                    ).start()
+                self._send_json({"ok": ok, "armed": mon.is_armed(), "already_armed": was_armed, "status": msg}, status=200 if ok else 409)
+                return
+
+            if path == "/api/security/disarm":
+                was_armed = mon.is_armed()
+                msg = mon.disarm()
+                if was_armed:
+                    if reason == "auto_home":
+                        who_lbl = who or "Family member"
+                        threading.Thread(
+                            target=_safe_notify,
+                            args=(token, chat_id, f"[Auto Security] {who_lbl} arrived home — Security Mode DISABLED.\n\n{msg}"),
+                            daemon=True,
+                        ).start()
+                    elif reason == "hub":
+                        threading.Thread(
+                            target=_safe_notify,
+                            args=(token, chat_id, f"[VickyHome Hub] Security Mode DISABLED.\n\n{msg}"),
+                            daemon=True,
+                        ).start()
+                self._send_json({"ok": True, "armed": False, "was_armed": was_armed, "status": msg}, status=200)
+                return
+
+            self._send_json({"ok": False, "error": "Not found"}, status=404)
+
+    return SecurityApiHandler
+
+
+def start_security_api_server(cfg, token, chat_id, port=None):
+    if port is None:
+        try:
+            port = int(cfg.get("SEC_API_PORT", DEFAULT_SEC_API_PORT) or DEFAULT_SEC_API_PORT)
+        except Exception:
+            port = DEFAULT_SEC_API_PORT
+    if port <= 0:
+        return None
+    try:
+        srv = _ThreadingSecServer(("127.0.0.1", port), make_security_api_handler(cfg, token, chat_id))
+        threading.Thread(target=srv.serve_forever, name="sec-api", daemon=True).start()
+        return srv
+    except Exception as e:
+        print(f"[sec api start error] {e}", file=sys.stderr, flush=True)
+        return None
+
+
+def _hub_api(cfg, path, method="GET", payload=None, timeout=4):
+    urls = []
+    cfg_url = (cfg.get("HUB_URL") or "").strip().rstrip("/")
+    if cfg_url:
+        urls.append(cfg_url)
+    for fallback in ("http://127.0.0.1:80", "http://127.0.0.1:8888"):
+        if fallback not in urls:
+            urls.append(fallback)
+    last_err = "VickyHome Hub unreachable"
+    for base in urls:
+        body = None
+        headers = {"Connection": "close"}
+        if method.upper() == "POST":
+            body = json.dumps(payload or {}).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"{base}{path}", data=body, headers=headers, method=method.upper())
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8")), None
+        except urllib.error.HTTPError as e:
+            last_err = f"Hub HTTP {e.code}"
+        except Exception as e:
+            last_err = f"Hub unreachable ({e})"
+    return None, last_err
+
+
+def cmd_security_auto(cfg, rest):
+    arg = (rest or "").strip().lower()
+    if not arg or arg == "status":
+        res, err = _hub_api(cfg, "/api/presence/status", method="GET")
+        if err or not isinstance(res, dict):
+            return f"Could not read Auto-Security status: {err}"
+        sett = res.get("settings") or {}
+        auto_arm = bool(sett.get("auto_arm_away", True))
+        auto_dis = bool(sett.get("auto_disarm_home", True))
+        mems = res.get("members") or []
+        hc = int(res.get("home_count", 0) or 0)
+        return (
+            "Auto-Security Presence Status\n\n"
+            f"- Auto-Arm when everyone leaves: {'ENABLED' if auto_arm else 'DISABLED'}\n"
+            f"- Auto-Disarm on arrival: {'ENABLED' if auto_dis else 'DISABLED'}\n"
+            f"- Family phones tracked: {len(mems)} ({hc} home)\n"
+            f"- Grace period: {int(sett.get('away_grace_sec', 180) or 180)}s\n\n"
+            "Usage: /security_auto on | /security_auto off"
+        )
+    if arg in ("on", "enable", "enabled", "1", "true"):
+        payload = {"auto_arm_away": True, "auto_disarm_home": True}
+    elif arg in ("off", "disable", "disabled", "0", "false"):
+        payload = {"auto_arm_away": False, "auto_disarm_home": False}
+    else:
+        return "Usage: /security_auto on | /security_auto off | /security_auto status"
+
+    res, err = _hub_api(cfg, "/api/presence/settings", method="POST", payload=payload)
+    if err or not isinstance(res, dict):
+        return f"Failed to update Auto-Security: {err}"
+    return res.get("status") or ("Auto-Security UPDATED." if res.get("ok") else "Update failed.")
 
 
 def cmd_temp(_cfg):
@@ -3095,6 +3317,14 @@ def handle_message(cfg, token, owner_chat_id, msg):
         _, reply = SECURITY_MONITOR.arm(cfg, token, owner_chat_id)
     elif head == "/security_off" or norm_text == "security off":
         reply = SECURITY_MONITOR.disarm()
+    elif head in ("/security_auto", "/auto_security"):
+        reply = cmd_security_auto(cfg, rest)
+    elif norm_text in ("security auto", "security auto status"):
+        reply = cmd_security_auto(cfg, "status")
+    elif norm_text in ("security auto on", "security auto enable"):
+        reply = cmd_security_auto(cfg, "on")
+    elif norm_text in ("security auto off", "security auto disable"):
+        reply = cmd_security_auto(cfg, "off")
     elif norm_text == "security status":
         reply = cmd_security_status(cfg)
     elif head == "/snapshot":
@@ -3261,6 +3491,7 @@ def main():
         return
 
     _set_security_armed_flag(False)
+    start_security_api_server(cfg, token, chat_id)
 
     for _ in range(6):
         try:

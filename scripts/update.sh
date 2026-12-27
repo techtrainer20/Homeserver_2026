@@ -36,6 +36,11 @@ if [ "$MODE" = "--rollback" ]; then
         systemctl try-restart vickyhome-cinema.service || true
         echo "  -> Restored & restarted vickyhome-cinema.service"
     fi
+    if [ -f /usr/local/bin/vickyhome-hub.py.bak ]; then
+        cp -p /usr/local/bin/vickyhome-hub.py.bak /usr/local/bin/vickyhome-hub.py
+        systemctl try-restart vickyhome-hub.service || true
+        echo "  -> Restored & restarted vickyhome-hub.service"
+    fi
     echo "Rollback complete."
     exit 0
 fi
@@ -56,6 +61,7 @@ echo "[2/5] Running syntax validation before touching live files..."
 python3 -m py_compile \
     "${REPO_DIR}/dashboard/newdash25.py" \
     "${REPO_DIR}/cinema/vickyhome-cinema.py" \
+    "${REPO_DIR}/hub/vickyhome-hub.py" \
     "${REPO_DIR}/telegram-bot/vickyhome-telegram-bot.py" \
     "${REPO_DIR}/telegram-bot/vickyhome-auth-alert.py"
 bash -n "${REPO_DIR}/dashboard/start_dashboard.sh"
@@ -68,6 +74,7 @@ bash "${REPO_DIR}/scripts/backup_configs.sh" "${TARGET_USER}" || true
 [ -f /usr/local/bin/vickyhome-telegram-bot.py ] && cp -p /usr/local/bin/vickyhome-telegram-bot.py /usr/local/bin/vickyhome-telegram-bot.py.bak
 [ -f /usr/local/bin/vickyhome-auth-alert.py ] && cp -p /usr/local/bin/vickyhome-auth-alert.py /usr/local/bin/vickyhome-auth-alert.py.bak
 [ -f /usr/local/bin/vickyhome-cinema.py ] && cp -p /usr/local/bin/vickyhome-cinema.py /usr/local/bin/vickyhome-cinema.py.bak
+[ -f /usr/local/bin/vickyhome-hub.py ] && cp -p /usr/local/bin/vickyhome-hub.py /usr/local/bin/vickyhome-hub.py.bak
 
 echo "[4/5] Deploying updated scripts (user configs & secrets untouched)..."
 install -m 0755 "${REPO_DIR}/dashboard/newdash25.py" "${TARGET_HOME}/newdash25.py"
@@ -81,6 +88,9 @@ if [ ! -f /etc/vickyhome-cinema.conf ]; then
 fi
 install -m 0644 "${REPO_DIR}/systemd/vickyhome-cinema.service" /etc/systemd/system/vickyhome-cinema.service
 
+install -m 0755 "${REPO_DIR}/hub/vickyhome-hub.py" /usr/local/bin/vickyhome-hub.py
+install -m 0644 "${REPO_DIR}/systemd/vickyhome-hub.service" /etc/systemd/system/vickyhome-hub.service
+
 install -m 0755 "${REPO_DIR}/telegram-bot/vickyhome-telegram-bot.py" /usr/local/bin/vickyhome-telegram-bot.py
 install -m 0755 "${REPO_DIR}/telegram-bot/vickyhome-auth-alert.py" /usr/local/bin/vickyhome-auth-alert.py
 install -m 0755 "${REPO_DIR}/scripts/health_watchdog.sh" /usr/local/bin/health_watchdog.sh
@@ -90,7 +100,7 @@ install -m 0644 "${REPO_DIR}/systemd/vickyhome-watchdog.timer" /etc/systemd/syst
 systemctl daemon-reload
 
 echo "[5/5] Restarting updated background services..."
-systemctl try-restart vickyhome-telegram-bot.service vickyhome-auth-alert.service vickyhome-cinema.service || true
+systemctl try-restart vickyhome-telegram-bot.service vickyhome-auth-alert.service vickyhome-cinema.service vickyhome-hub.service || true
 
 echo ""
 echo "Update complete! Restart the wall dashboard when ready (or press Esc and run ~/start_dashboard.sh &)."
