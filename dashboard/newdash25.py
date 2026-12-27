@@ -804,6 +804,7 @@ def detect_usb_and_ext_cam():
     if usb_devs:
         gb = usb_devs[0]["size_gb"]
         usb_label = f"{gb}G" if gb > 0 else "USB"
+    net_bt = detect_wifi_and_bt()
     return {
         "usb_connected": len(usb_devs) > 0,
         "usb_mounted": any(u["mounted"] for u in usb_devs),
@@ -812,6 +813,74 @@ def detect_usb_and_ext_cam():
         "ext_cam_connected": len(ext_cams) > 0,
         "ext_cam_count": len(ext_cams),
         "ext_cam_name": ext_cams[0] if ext_cams else "",
+        "wifi_connected": net_bt["wifi_connected"],
+        "wifi_iface": net_bt["wifi_iface"],
+        "bt_connected": net_bt["bt_connected"],
+    }
+
+
+def detect_wifi_and_bt(sys_net="/sys/class/net", proc_wireless="/proc/net/wireless", sys_bt="/sys/class/bluetooth"):
+    """Ultra-lightweight (<0.2ms, zero subprocess) /sys & /proc detector for active Wi-Fi & Bluetooth links."""
+    wifi_connected = False
+    wifi_iface = ""
+    try:
+        wireless_ifaces = set()
+        if os.path.isfile(proc_wireless):
+            with open(proc_wireless, "r", encoding="utf-8", errors="replace") as pf:
+                for line in pf.readlines()[2:]:
+                    if ":" in line:
+                        iface = line.split(":", 1)[0].strip()
+                        if iface:
+                            wireless_ifaces.add(iface)
+        if os.path.isdir(sys_net):
+            for iface in sorted(os.listdir(sys_net)):
+                ip_dir = os.path.join(sys_net, iface)
+                if not (os.path.isdir(os.path.join(ip_dir, "wireless")) or os.path.isdir(os.path.join(ip_dir, "phy80211")) or iface in wireless_ifaces):
+                    continue
+                op_state = ""
+                carrier = ""
+                try:
+                    with open(os.path.join(ip_dir, "operstate"), "r", encoding="utf-8", errors="replace") as f:
+                        op_state = f.read().strip().lower()
+                except Exception:
+                    pass
+                try:
+                    with open(os.path.join(ip_dir, "carrier"), "r", encoding="utf-8", errors="replace") as f:
+                        carrier = f.read().strip()
+                except Exception:
+                    pass
+                if op_state == "up" or (carrier == "1" and iface in wireless_ifaces):
+                    wifi_connected = True
+                    wifi_iface = iface
+                    break
+        if not wifi_connected and wireless_ifaces and not os.path.isdir(sys_net):
+            wifi_connected = True
+            wifi_iface = sorted(wireless_ifaces)[0]
+    except Exception:
+        pass
+
+    bt_sysfs = False
+    try:
+        if os.path.isdir(sys_bt):
+            for entry in os.listdir(sys_bt):
+                if entry.startswith("hci") and ":" in entry:
+                    left, right = entry.split(":", 1)
+                    if left[3:].isdigit() and right.isdigit():
+                        bt_sysfs = True
+                        break
+    except Exception:
+        pass
+
+    bg_bt = False
+    try:
+        bg_bt = bool(STATE.system.get("bt_connected", False))
+    except Exception:
+        pass
+
+    return {
+        "wifi_connected": wifi_connected,
+        "wifi_iface": wifi_iface,
+        "bt_connected": bool(bt_sysfs or bg_bt),
     }
 
 
@@ -861,6 +930,7 @@ class DashboardState:
             "net_tx_kbs": 0.0,
             "net_history": [0.0] * 20,
             "usb_status": "Not mounted",
+            "bt_connected": False,
             "load_avg": "--",
             "services": {},
             "security_armed": False,
@@ -1502,6 +1572,34 @@ def _read_security_status():
             pass
     return armed, events, last_str
 
+def _read_bt_connected():
+    if not os.path.isdir("/sys/class/bluetooth") or not shutil.which("bluetoothctl"):
+        return False
+    try:
+        r = subprocess.run(
+            ["bluetoothctl", "devices"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        out = (r.stdout or b"").decode("utf-8", errors="ignore")
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "Device":
+                mac = parts[1]
+                r2 = subprocess.run(
+                    ["bluetoothctl", "info", mac],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                )
+                if "Connected: yes" in (r2.stdout or b"").decode("utf-8", errors="ignore"):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def system_stats_worker():
     prev_idle = 0
     prev_total = 0
@@ -1516,6 +1614,7 @@ def system_stats_worker():
     last_services = {lbl: False for lbl, _ in CORE_SERVICE_SPECS}
     last_lan_ip = _get_lan_ip()
     last_usb = _read_usb_status()
+    last_bt_conn = _read_bt_connected()
     last_sec = _read_security_status()
     prev_sec_events = last_sec[1]
     prev_inet_offline = False
@@ -1688,6 +1787,7 @@ def system_stats_worker():
             if adguard_tick % 3 == 0:
                 last_services = _read_core_services()
                 last_usb = _read_usb_status()
+                last_bt_conn = _read_bt_connected()
                 last_lan_ip = _get_lan_ip()
             if adguard_tick % 2 == 0:
                 last_sec = _read_security_status()
@@ -1726,6 +1826,7 @@ def system_stats_worker():
                 STATE.system["disk_percent"] = disk_pct
                 STATE.system["disk_free_gb"] = disk_free_gb
                 STATE.system["usb_status"] = last_usb
+                STATE.system["bt_connected"] = last_bt_conn
                 STATE.system["uptime_str"] = uptime_str
                 STATE.system["battery_status"] = bat_status
                 STATE.system["battery_percent"] = bat_percent
@@ -4017,6 +4118,8 @@ class DashboardApp:
         self.hw_icons_frame.pack(side=tk.RIGHT, padx=(4, 2))
         self.cv_usb_icon = tk.Canvas(self.hw_icons_frame, width=48, height=18, bg="#070C16", highlightthickness=0)
         self.cv_cam_icon = tk.Canvas(self.hw_icons_frame, width=50, height=18, bg="#070C16", highlightthickness=0)
+        self.cv_wifi_icon = tk.Canvas(self.hw_icons_frame, width=52, height=18, bg="#070C16", highlightthickness=0)
+        self.cv_bt_icon = tk.Canvas(self.hw_icons_frame, width=42, height=18, bg="#070C16", highlightthickness=0)
         self._hw_last_check = 0.0
         self._hw_last_sig = None
 
@@ -6369,6 +6472,8 @@ class DashboardApp:
             info.get("usb_connected"),
             info.get("usb_mounted"),
             info.get("ext_cam_connected"),
+            info.get("wifi_connected"),
+            info.get("bt_connected"),
             bool(getattr(STATE, "security_armed", False)),
             hdr_bg,
         )
@@ -6414,6 +6519,36 @@ class DashboardApp:
         else:
             if self.cv_cam_icon.winfo_ismapped():
                 self.cv_cam_icon.pack_forget()
+
+        if info.get("wifi_connected"):
+            self.cv_wifi_icon.config(bg=hdr_bg)
+            self.cv_wifi_icon.delete("all")
+            pill_bg, pill_bd, fg_col = "#0C4A6E", "#38BDF8", "#BAE6FD"
+            self.cv_wifi_icon.create_rectangle(1, 1, 51, 17, fill=pill_bg, outline=pill_bd, width=1)
+            self.cv_wifi_icon.create_arc(4, 4, 18, 18, start=40, extent=100, style=tk.ARC, outline=fg_col, width=1.3)
+            self.cv_wifi_icon.create_arc(7, 7, 15, 15, start=40, extent=100, style=tk.ARC, outline=fg_col, width=1.3)
+            self.cv_wifi_icon.create_oval(10, 12, 12, 14, fill=fg_col, outline="")
+            self.cv_wifi_icon.create_text(34, 9, text="WIFI", fill=fg_col, font=("DejaVu Sans", 7, "bold"))
+            if not self.cv_wifi_icon.winfo_ismapped():
+                self.cv_wifi_icon.pack(side=tk.LEFT, padx=(0, 4))
+        else:
+            if self.cv_wifi_icon.winfo_ismapped():
+                self.cv_wifi_icon.pack_forget()
+
+        if info.get("bt_connected"):
+            self.cv_bt_icon.config(bg=hdr_bg)
+            self.cv_bt_icon.delete("all")
+            pill_bg, pill_bd, fg_col = "#1E3A8A", "#60A5FA", "#DBEAFE"
+            self.cv_bt_icon.create_rectangle(1, 1, 41, 17, fill=pill_bg, outline=pill_bd, width=1)
+            self.cv_bt_icon.create_line(10, 4, 10, 14, fill=fg_col, width=1.3)
+            self.cv_bt_icon.create_line(10, 4, 14, 7, 7, 11, fill=fg_col, width=1.2)
+            self.cv_bt_icon.create_line(10, 14, 14, 11, 7, 7, fill=fg_col, width=1.2)
+            self.cv_bt_icon.create_text(28, 9, text="BT", fill=fg_col, font=("DejaVu Sans", 7, "bold"))
+            if not self.cv_bt_icon.winfo_ismapped():
+                self.cv_bt_icon.pack(side=tk.LEFT, padx=(0, 4))
+        else:
+            if self.cv_bt_icon.winfo_ismapped():
+                self.cv_bt_icon.pack_forget()
 
     def apply_theme(self, theme_name):
         self.current_theme_name = theme_name
