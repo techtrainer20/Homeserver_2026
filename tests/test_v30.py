@@ -942,6 +942,7 @@ class TestFullStackV19(unittest.TestCase):
                 {"HOST": "127.0.0.1", "PORT": "0", "LAN_ONLY": "1"},
                 repo_dir=str(local_repo),
                 update_log_path=str(td / "upd.log"),
+                update_state_path=str(td / "upd_state.json"),
             )
             srv = hub._ThreadingHubServer(("127.0.0.1", 0), hub.make_hub_handler(backend))
             hub_url = f"http://127.0.0.1:{srv.server_address[1]}"
@@ -954,6 +955,30 @@ class TestFullStackV19(unittest.TestCase):
                 self.assertTrue(st["update_available"])
                 self.assertEqual(st["behind"], 1)
                 self.assertIn("Auto security update", st["remote_msg"])
+                self.assertIn("Auto security update", st["pending_features"])
+
+                # Progress stage parser
+                self.assertEqual(backend._parse_update_progress("[3/5] Backing up...", True)["pct"], 58)
+                self.assertEqual(backend._parse_update_progress("Update complete!", False)["pct"], 100)
+
+                # Simulate completed update -> just_updated & installed_features, then /api/update/ack
+                pre_sha = st["local_sha"]
+                subprocess.run(["git", "-C", str(local_repo), "pull", "--ff-only"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                (td / "upd.log").write_text("[1/5] Pulling...\nUpdate complete!\n", encoding="utf-8")
+                backend._save_update_state({"pre_sha": pre_sha, "pending_ack": True, "started_at": int(time.time())})
+
+                c_st2, _, b_st2 = self._req("/api/update/status", base=hub_url, token=None)
+                self.assertEqual(c_st2, 200)
+                st2 = json.loads(b_st2.decode("utf-8"))
+                self.assertTrue(st2["just_updated"])
+                self.assertEqual(st2["progress"]["pct"], 100)
+                self.assertIn("Auto security update", st2["installed_features"])
+
+                c_ack, _, b_ack = self._req("/api/update/ack", method="POST", body={}, base=hub_url, token=None)
+                self.assertEqual(c_ack, 200)
+                self.assertTrue(json.loads(b_ack.decode("utf-8"))["ok"])
+                c_st3, _, b_st3 = self._req("/api/update/status", base=hub_url, token=None)
+                self.assertFalse(json.loads(b_st3.decode("utf-8"))["just_updated"])
 
                 # Missing repo returns clean 409 error on update run
                 backend.repo_dir_override = str(td / "missing_repo")

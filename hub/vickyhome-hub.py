@@ -57,6 +57,7 @@ PRESENCE_SETTINGS_PATH = "/etc/vickyhome-presence-settings.json"
 HEALER_BIN = "/usr/local/bin/vickyhome-ai-healer.py"
 HEALER_STATE = "/var/lib/vickyhome-ai-healer/state.json"
 UPDATE_LOG_PATH = "/var/log/vickyhome-update.log"
+UPDATE_STATE_PATH = "/var/log/vickyhome-update.state.json"
 
 ALLOWED_RESTART_SERVICES = (
     "AdGuardHome",
@@ -235,6 +236,7 @@ class HubBackend:
         tgbot_conf_path=TGBOT_CONF_PATH,
         repo_dir=None,
         update_log_path=UPDATE_LOG_PATH,
+        update_state_path=UPDATE_STATE_PATH,
     ):
         self.cfg = dict(cfg)
         self.dash_conf_path = dash_conf_path
@@ -247,6 +249,7 @@ class HubBackend:
         self.tgbot_conf_path = tgbot_conf_path
         self.repo_dir_override = repo_dir
         self.update_log_path = update_log_path
+        self.update_state_path = update_state_path
         self._update_lock = threading.Lock()
         self.dash_url = self.cfg.get("DASH_URL", "http://127.0.0.1:8765").rstrip("/")
         self.cinema_url = self.cfg.get("CINEMA_URL", "http://127.0.0.1:8096").rstrip("/")
@@ -658,10 +661,88 @@ class HubBackend:
             rc, out, err = run_cmd(["git", "-C", repo] + list(args), timeout=timeout)
         return rc, out, err
 
+    def _load_update_state(self):
+        try:
+            if self.update_state_path and os.path.isfile(self.update_state_path):
+                with open(self.update_state_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return {}
+
+    def _save_update_state(self, state):
+        try:
+            if not self.update_state_path:
+                return False
+            parent = os.path.dirname(self.update_state_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = self.update_state_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(state, f, indent=2)
+            os.replace(tmp, self.update_state_path)
+            return True
+        except Exception:
+            return False
+
+    def ack_update_notice(self):
+        st = self._load_update_state()
+        st["pending_ack"] = False
+        self._save_update_state(st)
+        return True
+
+    def _parse_update_progress(self, log_tail, running):
+        txt = log_tail or ""
+        if "Update complete!" in txt:
+            return {"pct": 100, "step": 5, "label": "Update complete! All services running.", "error": ""}
+        if "[5/5]" in txt:
+            prog = {"pct": 90, "step": 5, "label": "Restarting VickyHome services...", "error": ""}
+        elif "[4/5]" in txt:
+            prog = {"pct": 76, "step": 4, "label": "Installing updated services...", "error": ""}
+        elif "[3/5]" in txt:
+            prog = {"pct": 58, "step": 3, "label": "Backing up settings & old version...", "error": ""}
+        elif "[2/5]" in txt:
+            prog = {"pct": 38, "step": 2, "label": "Checking code syntax & safety...", "error": ""}
+        elif "[1/5]" in txt or "Starting safe update" in txt:
+            prog = {"pct": 18, "step": 1, "label": "Downloading latest update from GitHub...", "error": ""}
+        else:
+            prog = {"pct": 10 if running else 0, "step": 0, "label": "Preparing update..." if running else "", "error": ""}
+
+        if not running and txt and "Update complete!" not in txt:
+            for line in reversed(txt.splitlines()):
+                low = line.lower()
+                if any(k in low for k in ("fatal:", "error:", "syntaxerror", "failed", "aborted")):
+                    prog["error"] = line.strip()[:140]
+                    break
+        return prog
+
+    def _read_feature_list(self, repo, rev_spec, limit=6):
+        rc, out, _ = self._run_git(
+            repo, ["log", "--no-merges", f"-n{int(limit)}", "--format=%s", rev_spec], timeout=4
+        )
+        if rc != 0 or not out:
+            rc, out, _ = self._run_git(
+                repo, ["log", f"-n{int(limit)}", "--format=%s", rev_spec], timeout=4
+            )
+        feats = []
+        if rc == 0 and out:
+            for line in out.splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                if s.lower().startswith("merge pull request"):
+                    continue
+                if s not in feats:
+                    feats.append(s)
+        return feats[:limit]
+
     def get_update_status(self, fetch=False):
         repo = self.find_repo_dir()
         running = self._is_update_running()
         log_tail = self._read_update_log()
+        progress = self._parse_update_progress(log_tail, running)
         if not repo:
             return {
                 "ok": False,
@@ -669,6 +750,11 @@ class HubBackend:
                 "running": running,
                 "update_available": False,
                 "behind": 0,
+                "progress": progress,
+                "pending_features": [],
+                "installed_features": [],
+                "recent_features": [],
+                "just_updated": False,
                 "log_tail": log_tail,
                 "error": "Cloned repo not found (expected ~/Homeserver_2026 or REPO_DIR in /etc/vickyhome-hub.conf)",
             }
@@ -677,7 +763,7 @@ class HubBackend:
         if fetch:
             rc_f, _, err_f = self._run_git(repo, ["fetch", "origin", "--quiet"], timeout=18)
             if rc_f != 0:
-                fetch_err = err_f or "git fetch failed"
+                fetch_err = err_f or "Could not reach GitHub"
 
         _, branch, _ = self._run_git(repo, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=4)
         branch = branch or "main"
@@ -696,6 +782,20 @@ class HubBackend:
         _, remote_sha, _ = self._run_git(repo, ["rev-parse", "--short", upstream], timeout=4)
         _, remote_msg, _ = self._run_git(repo, ["log", "-1", "--format=%s", upstream], timeout=4)
 
+        pending_features = self._read_feature_list(repo, f"HEAD..{upstream}", limit=6) if behind > 0 else []
+        recent_features = self._read_feature_list(repo, "HEAD", limit=5)
+
+        st = self._load_update_state()
+        just_updated = False
+        installed_features = []
+        if st.get("pending_ack") and not running and progress.get("pct") == 100:
+            just_updated = True
+            pre_sha = str(st.get("pre_sha") or "").strip()
+            if pre_sha and local_sha and pre_sha != local_sha:
+                installed_features = self._read_feature_list(repo, f"{pre_sha}..HEAD", limit=6)
+            if not installed_features:
+                installed_features = recent_features[:4]
+
         return {
             "ok": not bool(fetch_err),
             "repo_found": True,
@@ -708,6 +808,11 @@ class HubBackend:
             "behind": behind,
             "update_available": behind > 0,
             "running": running,
+            "progress": progress,
+            "pending_features": pending_features,
+            "installed_features": installed_features,
+            "recent_features": recent_features,
+            "just_updated": just_updated,
             "fetch_error": fetch_err,
             "log_tail": log_tail,
         }
@@ -724,6 +829,13 @@ class HubBackend:
             rc_chk, _, err_chk = run_cmd(["bash", "-n", upd_script], timeout=5)
             if rc_chk != 0:
                 return False, f"Update script syntax check failed: {err_chk}"
+
+            _, pre_sha, _ = self._run_git(repo, ["rev-parse", "--short", "HEAD"], timeout=4)
+            self._save_update_state({
+                "pre_sha": pre_sha or "",
+                "pending_ack": True,
+                "started_at": int(time.time()),
+            })
 
             try:
                 log_dir = os.path.dirname(self.update_log_path)
@@ -1938,6 +2050,29 @@ HUB_HTML = r"""<!DOCTYPE html>
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
 
+  /* Clean Update Buffer & Release Notes */
+  .upd-prog-wrap { background: var(--surface2); border: 1px solid var(--border); border-radius: 12px; padding: 11px 12px; margin-bottom: 10px; }
+  .upd-prog-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 0.8rem; font-weight: 700; color: #E2E8F0; margin-bottom: 8px; }
+  .upd-spin {
+    display: inline-block; width: 13px; height: 13px; border: 2px solid rgba(56,189,248,0.28);
+    border-top-color: var(--cyan); border-radius: 50%; animation: updSpin 0.8s linear infinite; vertical-align: middle; margin-right: 6px;
+  }
+  @keyframes updSpin { to { transform: rotate(360deg); } }
+  .upd-bar-bg { width: 100%; height: 8px; background: #070B14; border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+  .upd-bar-fill {
+    height: 100%; width: 0%; border-radius: 999px; transition: width 0.45s ease;
+    background: linear-gradient(90deg, #0284C7, #38BDF8, #22C55E, #38BDF8);
+    background-size: 200% 100%; animation: updShimmer 1.6s linear infinite;
+  }
+  @keyframes updShimmer { 0% { background-position: 0% 0%; } 100% { background-position: 200% 0%; } }
+  .feat-box { background: rgba(15, 23, 42, 0.72); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; margin-bottom: 10px; }
+  .feat-hdr { font-size: 0.76rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.05em; color: #86EFAC; margin-bottom: 6px; }
+  .feat-list { list-style: none; display: flex; flex-direction: column; gap: 5px; }
+  .feat-list li { font-size: 0.82rem; color: #E2E8F0; line-height: 1.4; display: flex; gap: 7px; align-items: flex-start; }
+  .feat-list li::before { content: "\2713"; color: #4ADE80; font-weight: 900; flex-shrink: 0; }
+  details.upd-raw { margin-top: 6px; }
+  details.upd-raw summary { font-size: 0.75rem; color: var(--muted); cursor: pointer; user-select: none; }
+
   /* Toast */
   #toast {
     position: fixed; bottom: 80px; left: 50%; transform: translateX(-50%); z-index: 99;
@@ -1986,6 +2121,25 @@ HUB_HTML = r"""<!DOCTYPE html>
           <div class="metric-box"><div class="k">CPU Temp</div><div class="v" id="mTemp">--</div><div class="s" id="mLoad">Load --</div></div>
           <div class="metric-box"><div class="k">Disk Free</div><div class="v" id="mDisk">--</div><div class="s" id="mDiskPct">--</div></div>
           <div class="metric-box"><div class="k">Ads Blocked</div><div class="v" id="mAds">--</div><div class="s" id="mAdsPct">--</div></div>
+        </div>
+      </div>
+
+      <div class="card" id="homeUpdCard" style="display:none;border-color:rgba(56,189,248,0.45);">
+        <div class="card-hdr">
+          <div class="card-title" id="homeUpdTitle">&#128260; Server Update</div>
+          <span class="badge amber" id="homeUpdBadge">Ready</span>
+        </div>
+        <div id="homeUpdProg" class="upd-prog-wrap" style="display:none;">
+          <div class="upd-prog-top"><span id="homeUpdStep"><span class="upd-spin"></span>Updating...</span><span id="homeUpdPct">0%</span></div>
+          <div class="upd-bar-bg"><div class="upd-bar-fill" id="homeUpdBar"></div></div>
+        </div>
+        <div id="homeUpdFeats" class="feat-box" style="display:none;">
+          <div class="feat-hdr" id="homeUpdFeatHdr">New Features</div>
+          <ul class="feat-list" id="homeUpdFeatList"></ul>
+        </div>
+        <div class="btn-grid-2" id="homeUpdBtns">
+          <button class="btn btn-green" id="homeUpdRunBtn" onclick="runServerUpdate()">Update Server Now</button>
+          <button class="btn" id="homeUpdAltBtn" onclick="switchTab('tools')">Details</button>
         </div>
       </div>
 
@@ -2314,16 +2468,27 @@ HUB_HTML = r"""<!DOCTYPE html>
       <div class="card">
         <div class="card-hdr">
           <div class="card-title">&#128260; Server Software Update</div>
-          <span class="badge" id="updBadge">Not checked</span>
+          <span class="badge" id="updBadge">Ready</span>
         </div>
-        <div id="updInfo" style="font-size:0.82rem;color:#CBD5E1;line-height:1.5;margin-bottom:10px;">
-          Checks GitHub safely. Never touches your <code>/etc/</code> secrets, presence roster, or <code>dashboard_config.json</code>.
+        <div id="updInfo" style="font-size:0.83rem;color:#CBD5E1;line-height:1.5;margin-bottom:10px;">
+          Safe 1-click updates — your settings &amp; secrets are always preserved.
         </div>
-        <div class="btn-grid-2" style="margin-bottom:10px;">
-          <button class="btn btn-cyan" onclick="loadUpdateStatus(true)">Check Updates</button>
+        <div id="updProgBox" class="upd-prog-wrap" style="display:none;">
+          <div class="upd-prog-top"><span id="updProgTxt"><span class="upd-spin"></span>Updating...</span><span id="updProgPct">0%</span></div>
+          <div class="upd-bar-bg"><div class="upd-bar-fill" id="updProgBar"></div></div>
+        </div>
+        <div id="updFeatBox" class="feat-box" style="display:none;">
+          <div class="feat-hdr" id="updFeatHdr">What's New</div>
+          <ul class="feat-list" id="updFeatList"></ul>
+        </div>
+        <div class="btn-grid-2" style="margin-bottom:8px;">
+          <button class="btn btn-cyan" id="btnCheckUpd" onclick="loadUpdateStatus(true)">Check Updates</button>
           <button class="btn btn-green" id="btnRunUpd" onclick="runServerUpdate()">Update Server Now</button>
         </div>
-        <pre class="ai-box" id="updLog" style="display:none;max-height:200px;"></pre>
+        <details class="upd-raw" id="updRawWrap" style="display:none;">
+          <summary>Technical Update Log</summary>
+          <pre class="ai-box" id="updLog" style="margin-top:6px;max-height:180px;"></pre>
+        </details>
       </div>
 
       <div class="card">
@@ -2666,46 +2831,168 @@ HUB_HTML = r"""<!DOCTYPE html>
   }
 
   let updPollT = null;
-  async function loadUpdateStatus(doFetch) {
+  function _renderFeatList(listEl, boxEl, hdrEl, title, items) {
+    if (!items || !items.length) {
+      boxEl.style.display = "none";
+      return;
+    }
+    hdrEl.textContent = title;
+    listEl.innerHTML = items.map(t => "<li>" + esc(t) + "</li>").join("");
+    boxEl.style.display = "block";
+  }
+
+  function renderUpdateUi(u) {
     const bdg = document.getElementById("updBadge");
     const info = document.getElementById("updInfo");
+    const progBox = document.getElementById("updProgBox");
+    const progTxt = document.getElementById("updProgTxt");
+    const progPct = document.getElementById("updProgPct");
+    const progBar = document.getElementById("updProgBar");
+    const featBox = document.getElementById("updFeatBox");
+    const featHdr = document.getElementById("updFeatHdr");
+    const featList = document.getElementById("updFeatList");
+    const rawWrap = document.getElementById("updRawWrap");
     const logEl = document.getElementById("updLog");
-    if (doFetch) bdg.textContent = "Checking...";
-    try {
-      const r = await fetch("/api/update/status" + (doFetch ? "?fetch=1" : ""));
-      const u = await r.json();
-      if (!u.repo_found) {
-        bdg.textContent = "No Repo";
-        bdg.className = "badge amber";
-        info.textContent = u.error || "Repo folder not found.";
-        return;
+    const btnRun = document.getElementById("btnRunUpd");
+
+    const hCard = document.getElementById("homeUpdCard");
+    const hTitle = document.getElementById("homeUpdTitle");
+    const hBdg = document.getElementById("homeUpdBadge");
+    const hProg = document.getElementById("homeUpdProg");
+    const hStep = document.getElementById("homeUpdStep");
+    const hPct = document.getElementById("homeUpdPct");
+    const hBar = document.getElementById("homeUpdBar");
+    const hFeats = document.getElementById("homeUpdFeats");
+    const hFeatHdr = document.getElementById("homeUpdFeatHdr");
+    const hFeatList = document.getElementById("homeUpdFeatList");
+    const hRunBtn = document.getElementById("homeUpdRunBtn");
+    const hAltBtn = document.getElementById("homeUpdAltBtn");
+
+    if (!u.repo_found) {
+      bdg.textContent = "Not Linked";
+      bdg.className = "badge amber";
+      info.textContent = u.error || "Repo folder not found.";
+      progBox.style.display = "none";
+      featBox.style.display = "none";
+      hCard.style.display = "none";
+      return;
+    }
+
+    const prog = u.progress || {};
+    const pct = Math.max(0, Math.min(100, Number(prog.pct || 0)));
+
+    if (u.running) {
+      bdg.textContent = "Updating " + pct + "%";
+      bdg.className = "badge amber";
+      btnRun.disabled = true;
+      btnRun.textContent = "Updating...";
+      progBox.style.display = "block";
+      progTxt.innerHTML = '<span class="upd-spin"></span>' + esc(prog.label || "Updating server...");
+      progPct.textContent = pct + "%";
+      progBar.style.width = Math.max(8, pct) + "%";
+
+      hCard.style.display = "block";
+      hTitle.textContent = "🔄 Updating Server...";
+      hBdg.textContent = pct + "%";
+      hBdg.className = "badge amber";
+      hProg.style.display = "block";
+      hStep.innerHTML = '<span class="upd-spin"></span>' + esc(prog.label || "Updating server...");
+      hPct.textContent = pct + "%";
+      hBar.style.width = Math.max(8, pct) + "%";
+      hRunBtn.disabled = true;
+      hRunBtn.textContent = "Updating...";
+    } else {
+      btnRun.disabled = false;
+      btnRun.textContent = "Update Server Now";
+      hRunBtn.disabled = false;
+      progBox.style.display = prog.error ? "block" : "none";
+      if (prog.error) {
+        progTxt.textContent = "Update issue: " + prog.error;
+        progPct.textContent = "Error";
+        progBar.style.width = "100%";
       }
-      if (u.running) {
-        bdg.textContent = "Updating...";
-        bdg.className = "badge amber";
-      } else if (u.fetch_error) {
-        bdg.textContent = "Check Error";
+
+      if (u.fetch_error) {
+        bdg.textContent = "Offline Check";
         bdg.className = "badge amber";
       } else if (u.update_available) {
-        bdg.textContent = u.behind + " update" + (u.behind > 1 ? "s" : "") + " ready";
+        bdg.textContent = u.behind + " New Update" + (u.behind > 1 ? "s" : "");
         bdg.className = "badge amber";
+      } else if (u.just_updated) {
+        bdg.textContent = "Updated!";
+        bdg.className = "badge ok";
       } else {
         bdg.textContent = "Up to date";
         bdg.className = "badge ok";
       }
-      let msg = "Branch: " + u.branch + " (" + u.local_sha + ") • " + (u.local_msg || "");
+
+      // Clean Home Dash Banner (shown only when update ready or just updated)
       if (u.update_available) {
-        msg += "\nLatest on GitHub: " + u.remote_sha + " — " + (u.remote_msg || "");
+        hCard.style.display = "block";
+        hTitle.textContent = "🆕 Server Update Ready";
+        hBdg.textContent = u.behind + " new";
+        hBdg.className = "badge amber";
+        hProg.style.display = "none";
+        _renderFeatList(hFeatList, hFeats, hFeatHdr, "What's Coming in This Update", u.pending_features);
+        hRunBtn.style.display = "inline-block";
+        hRunBtn.textContent = "Update Server Now";
+        hRunBtn.onclick = runServerUpdate;
+        hAltBtn.textContent = "Tools";
+        hAltBtn.onclick = () => switchTab("tools");
+      } else if (u.just_updated) {
+        hCard.style.display = "block";
+        hTitle.textContent = "✅ Server Updated!";
+        hBdg.textContent = "Latest (" + esc(u.local_sha) + ")";
+        hBdg.className = "badge ok";
+        hProg.style.display = "none";
+        _renderFeatList(hFeatList, hFeats, hFeatHdr, "New Features Installed", u.installed_features);
+        hRunBtn.style.display = "inline-block";
+        hRunBtn.textContent = "Got it";
+        hRunBtn.onclick = ackUpdateNotice;
+        hAltBtn.textContent = "Open Tools";
+        hAltBtn.onclick = () => switchTab("tools");
+      } else {
+        hCard.style.display = "none";
       }
-      if (u.fetch_error) msg += "\nFetch note: " + u.fetch_error;
-      info.innerHTML = esc(msg).replace(/\n/g, "<br>");
-      if (u.log_tail) {
-        logEl.style.display = "block";
-        logEl.textContent = u.log_tail;
-        logEl.scrollTop = logEl.scrollHeight;
-      }
+    }
+
+    let infoTxt = "Version: " + (u.branch || "main") + " • " + (u.local_sha || "--");
+    if (u.local_msg) infoTxt += " — " + u.local_msg;
+    if (u.fetch_error) infoTxt += " (Check failed: " + u.fetch_error + ")";
+    info.textContent = infoTxt;
+
+    if (u.update_available && (u.pending_features || []).length) {
+      _renderFeatList(featList, featBox, featHdr, "New Features Ready to Install", u.pending_features);
+    } else if (u.just_updated && (u.installed_features || []).length) {
+      _renderFeatList(featList, featBox, featHdr, "Just Installed — New Features", u.installed_features);
+    } else if ((u.recent_features || []).length) {
+      _renderFeatList(featList, featBox, featHdr, "Latest Installed Features", u.recent_features);
+    } else {
+      featBox.style.display = "none";
+    }
+
+    if (u.log_tail) {
+      rawWrap.style.display = "block";
+      logEl.textContent = u.log_tail;
+    } else {
+      rawWrap.style.display = "none";
+    }
+  }
+
+  async function loadUpdateStatus(doFetch) {
+    const bdg = document.getElementById("updBadge");
+    const info = document.getElementById("updInfo");
+    if (doFetch) {
+      bdg.textContent = "Checking...";
+      bdg.className = "badge amber";
+      info.innerHTML = '<span class="upd-spin"></span>Checking GitHub for new features...';
+    }
+    try {
+      const r = await fetch("/api/update/status" + (doFetch ? "?fetch=1" : ""));
+      const u = await r.json();
+      renderUpdateUi(u);
       if (u.running && !updPollT) {
-        updPollT = setTimeout(() => { updPollT = null; loadUpdateStatus(false); }, 2500);
+        updPollT = setTimeout(() => { updPollT = null; loadUpdateStatus(false); }, 2000);
       }
     } catch (e) {
       if (updPollT) return;
@@ -2714,14 +3001,22 @@ HUB_HTML = r"""<!DOCTYPE html>
     }
   }
 
+  async function ackUpdateNotice() {
+    try { await apiPost("/api/update/ack", {}); } catch (e) {}
+    document.getElementById("homeUpdCard").style.display = "none";
+    loadUpdateStatus(false);
+  }
+
   async function runServerUpdate() {
-    if (!confirm("Update server now?\n\nThis backs up your configs & binaries first, checks syntax, pulls latest code, and restarts services safely.")) return;
-    const btn = document.getElementById("btnRunUpd");
-    const logEl = document.getElementById("updLog");
-    btn.disabled = true;
-    btn.textContent = "Updating...";
-    logEl.style.display = "block";
-    logEl.textContent = "Starting safe server update...";
+    if (!confirm("Update server now?\n\nYour configs & secrets stay untouched. A clean progress bar will track the update.")) return;
+    renderUpdateUi({
+      repo_found: true,
+      running: true,
+      progress: { pct: 12, label: "Starting safe update..." },
+      pending_features: [],
+      installed_features: [],
+      recent_features: [],
+    });
     try {
       const res = await apiPost("/api/update/run", {});
       showToast(res.status || res.error || "Update started");
@@ -2732,32 +3027,29 @@ HUB_HTML = r"""<!DOCTYPE html>
           try {
             const r = await fetch("/api/update/status");
             const u = await r.json();
-            if (u.log_tail) {
-              logEl.textContent = u.log_tail;
-              logEl.scrollTop = logEl.scrollHeight;
-            }
+            renderUpdateUi(u);
             if (!u.running && tries > 2) {
-              btn.disabled = false;
-              btn.textContent = "Update Server Now";
-              loadUpdateStatus(false);
               showToast("Server updated!");
+              if (u.just_updated) switchTab("home");
               return;
             }
           } catch (e) {
-            logEl.textContent += "\nRestarting VickyHome Hub service...";
+            renderUpdateUi({
+              repo_found: true,
+              running: true,
+              progress: { pct: 92, label: "Restarting VickyHome Hub service..." },
+            });
           }
-          if (tries < 30) setTimeout(poll, 2000);
-          else { btn.disabled = false; btn.textContent = "Update Server Now"; }
+          if (tries < 35) setTimeout(poll, 1800);
+          else loadUpdateStatus(false);
         };
-        setTimeout(poll, 1500);
+        setTimeout(poll, 1200);
       } else {
-        btn.disabled = false;
-        btn.textContent = "Update Server Now";
+        loadUpdateStatus(false);
       }
     } catch (e) {
-      btn.disabled = false;
-      btn.textContent = "Update Server Now";
       showToast("Update request failed");
+      loadUpdateStatus(false);
     }
   }
 
@@ -3026,6 +3318,7 @@ HUB_HTML = r"""<!DOCTYPE html>
 
   refreshAll(false);
   loadPresence();
+  loadUpdateStatus(false);
   fetch("/api/anchor/latest").then(r => r.json()).then(a => { if (a && a.speech_text) { anchorCache = a; renderAnchor(a); } }).catch(() => {});
   setInterval(() => { refreshAll(false); loadPresence(); }, 10000);
 </script>
@@ -3712,6 +4005,9 @@ def make_hub_handler(backend):
             if path == "/api/update/run":
                 ok, msg = backend.start_server_update()
                 self._send_json({"ok": ok, "status": msg}, status=200 if ok else 409)
+                return
+            if path == "/api/update/ack":
+                self._send_json({"ok": backend.ack_update_notice()})
                 return
             self._send_json({"error": "Not found"}, status=404)
 
