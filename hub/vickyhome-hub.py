@@ -1833,8 +1833,8 @@ MANIFEST_JSON = json.dumps({
     "short_name": "VickyHome",
     "start_url": "/",
     "display": "standalone",
-    "background_color": "#060912",
-    "theme_color": "#0EA5E9",
+    "background_color": "#080406",
+    "theme_color": "#DC2626",
     "icons": [
         {
             "src": "/icon.svg",
@@ -1846,11 +1846,17 @@ MANIFEST_JSON = json.dumps({
 })
 
 ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
-<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0EA5E9"/><stop offset="100%" stop-color="#6366F1"/></linearGradient></defs>
-<rect width="192" height="192" rx="44" fill="#070B14"/>
-<rect x="14" y="14" width="164" height="164" rx="34" fill="url(#g)" opacity="0.18"/>
-<path d="M96 38 L150 82 L150 148 L114 148 L114 108 L78 108 L78 148 L42 148 L42 82 Z" fill="url(#g)"/>
-<circle cx="96" cy="78" r="10" fill="#FDE047"/>
+<defs>
+  <linearGradient id="armor" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#DC2626"/><stop offset="100%" stop-color="#7F1D1D"/></linearGradient>
+  <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FDE047"/><stop offset="100%" stop-color="#D97706"/></linearGradient>
+  <radialGradient id="arc" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#E0F2FE"/><stop offset="55%" stop-color="#38BDF8"/><stop offset="100%" stop-color="#0284C7"/></radialGradient>
+</defs>
+<rect width="192" height="192" rx="44" fill="#080406"/>
+<rect x="12" y="12" width="168" height="168" rx="34" fill="url(#armor)" opacity="0.28" stroke="url(#gold)" stroke-width="3"/>
+<path d="M96 34 L152 80 L144 150 L48 150 L40 80 Z" fill="url(#armor)" stroke="url(#gold)" stroke-width="4"/>
+<circle cx="96" cy="98" r="28" fill="#09131F" stroke="#38BDF8" stroke-width="4"/>
+<polygon points="96,76 116,112 76,112" fill="none" stroke="url(#arc)" stroke-width="4"/>
+<circle cx="96" cy="100" r="9" fill="url(#arc)"/>
 </svg>"""
 
 
@@ -1859,20 +1865,22 @@ HUB_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<meta name="theme-color" content="#060912">
+<meta name="theme-color" content="#080406">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <title>VickyHome Hub v__VERSION__</title>
 <style>
   :root {
-    --bg: #060912;
-    --surface: #0D1424;
-    --surface2: #131D33;
-    --border: #1F2D49;
-    --text: #F1F5F9;
-    --muted: #94A3B8;
+    --bg: #080406;
+    --surface: #12090D;
+    --surface2: #1A0E13;
+    --border: rgba(245, 158, 11, 0.34);
+    --text: #FEFCE8;
+    --muted: #D6C7B2;
     --cyan: #38BDF8;
+    --gold: #FACC15;
+    --crimson: #DC2626;
     --blue: #3B82F6;
     --green: #22C55E;
     --amber: #F59E0B;
@@ -1880,25 +1888,51 @@ HUB_HTML = r"""<!DOCTYPE html>
     --purple: #A855F7;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; -webkit-tap-highlight-color: transparent; }
-  body { background: var(--bg); color: var(--text); min-height: 100vh; padding-bottom: 84px; }
+  body {
+    background:
+      radial-gradient(circle at 10% 0%, rgba(185, 28, 28, 0.24), transparent 44%),
+      radial-gradient(circle at 90% 8%, rgba(56, 189, 248, 0.14), transparent 38%),
+      var(--bg);
+    color: var(--text); min-height: 100vh; padding-bottom: 84px;
+  }
+  body.theme-classic {
+    --bg: #060912;
+    --surface: #0D1424;
+    --surface2: #131D33;
+    --border: #1F2D49;
+    --text: #F1F5F9;
+    --muted: #94A3B8;
+    --gold: #38BDF8;
+    background: var(--bg);
+  }
   a { color: inherit; text-decoration: none; }
 
   /* Top App Bar */
   .topbar {
     position: sticky; top: 0; z-index: 50;
-    background: rgba(6, 9, 18, 0.92); backdrop-filter: blur(12px);
+    background: rgba(10, 5, 7, 0.92); backdrop-filter: blur(12px);
     border-bottom: 1px solid var(--border); padding: 12px 16px;
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    box-shadow: 0 2px 18px rgba(220, 38, 38, 0.16);
   }
+  body.theme-classic .topbar { background: rgba(6, 9, 18, 0.92); box-shadow: none; }
   .brand { display: flex; align-items: center; gap: 10px; }
   .brand-icon {
-    width: 34px; height: 34px; border-radius: 10px;
-    background: linear-gradient(135deg, #0EA5E9, #6366F1);
-    display: flex; align-items: center; justify-content: center; font-size: 1.15rem; font-weight: 800;
+    width: 36px; height: 36px; border-radius: 50%;
+    background: radial-gradient(circle, #E0F2FE 0%, #38BDF8 36%, #0C2A44 68%, #7F1D1D 100%);
+    border: 2px solid #FACC15;
+    box-shadow: 0 0 14px rgba(56, 189, 248, 0.55), inset 0 0 8px rgba(250, 204, 21, 0.45);
+    display: flex; align-items: center; justify-content: center; font-size: 0.72rem; font-weight: 900; color: #050912; letter-spacing: 0.03em;
   }
-  .brand h1 { font-size: 1.08rem; font-weight: 800; letter-spacing: -0.01em; }
-  .brand small { display: block; font-size: 0.72rem; color: var(--muted); }
-  .top-right { display: flex; align-items: center; gap: 8px; }
+  body.theme-classic .brand-icon {
+    border-radius: 10px; border: none; box-shadow: none; color: #FFF; font-size: 1.05rem;
+    background: linear-gradient(135deg, #0EA5E9, #6366F1);
+  }
+  .brand h1 { font-size: 1.08rem; font-weight: 800; letter-spacing: 0.01em; color: #FEF08A; }
+  body.theme-classic .brand h1 { color: var(--text); letter-spacing: -0.01em; }
+  .brand small { display: block; font-size: 0.72rem; color: #7DD3FC; font-weight: 600; }
+  body.theme-classic .brand small { color: var(--muted); font-weight: 400; }
+  .top-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
   .score-pill {
     padding: 5px 11px; border-radius: 999px; font-size: 0.78rem; font-weight: 800;
     background: rgba(34, 197, 94, 0.14); border: 1px solid rgba(34, 197, 94, 0.45); color: #86EFAC;
@@ -1907,29 +1941,36 @@ HUB_HTML = r"""<!DOCTYPE html>
   .score-pill.bad { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.5); color: #FCA5A5; }
   .icon-btn {
     background: var(--surface2); border: 1px solid var(--border); color: var(--text);
-    border-radius: 10px; padding: 7px 11px; font-size: 0.82rem; font-weight: 700; cursor: pointer;
+    border-radius: 10px; padding: 7px 10px; font-size: 0.78rem; font-weight: 700; cursor: pointer;
   }
+  .icon-btn.stark-btn { border-color: rgba(56, 189, 248, 0.5); color: #BAE6FD; background: rgba(12, 42, 68, 0.55); }
+  body.theme-classic .icon-btn.stark-btn { border-color: var(--border); color: var(--muted); background: var(--surface2); }
   .icon-btn:active { transform: scale(0.96); }
 
   /* Desktop Tabs + Mobile Bottom Nav */
   .nav-tabs {
     position: fixed; bottom: 0; left: 0; right: 0; z-index: 60;
-    background: rgba(11, 17, 30, 0.96); backdrop-filter: blur(12px);
+    background: rgba(14, 7, 10, 0.96); backdrop-filter: blur(12px);
     border-top: 1px solid var(--border);
     display: grid; grid-template-columns: repeat(7, 1fr); padding: 6px 2px calc(6px + env(safe-area-inset-bottom));
   }
+  body.theme-classic .nav-tabs { background: rgba(11, 17, 30, 0.96); }
   .nav-tab {
     background: none; border: none; color: var(--muted); cursor: pointer;
     display: flex; flex-direction: column; align-items: center; gap: 2px;
     padding: 6px 2px; border-radius: 10px; font-size: 0.7rem; font-weight: 700;
   }
   .nav-tab .ic { font-size: 1.15rem; line-height: 1.1; }
-  .nav-tab.active { color: var(--cyan); background: rgba(56, 189, 248, 0.12); }
+  .nav-tab.active {
+    color: var(--gold); background: rgba(220, 38, 38, 0.22);
+    box-shadow: inset 0 0 0 1px rgba(250, 204, 21, 0.42);
+  }
+  body.theme-classic .nav-tab.active { color: var(--cyan); background: rgba(56, 189, 248, 0.12); box-shadow: none; }
 
   @media (min-width: 820px) {
     body { padding-bottom: 24px; }
     .nav-tabs {
-      position: sticky; top: 59px; bottom: auto; border-top: none; border-bottom: 1px solid var(--border);
+      position: sticky; top: 61px; bottom: auto; border-top: none; border-bottom: 1px solid var(--border);
       display: flex; justify-content: center; gap: 8px; padding: 8px 16px;
     }
     .nav-tab { flex-direction: row; gap: 7px; padding: 8px 16px; font-size: 0.86rem; }
@@ -1943,11 +1984,20 @@ HUB_HTML = r"""<!DOCTYPE html>
 
   /* Cards & Grids */
   .card {
-    background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+    background: linear-gradient(160deg, rgba(24, 10, 14, 0.96), rgba(12, 8, 14, 0.97));
+    border: 1px solid var(--border); border-radius: 16px;
     padding: 15px; margin-bottom: 13px;
+    box-shadow: inset 0 1px 0 rgba(250, 204, 21, 0.16), 0 8px 22px rgba(0, 0, 0, 0.42);
   }
+  body.theme-classic .card { background: var(--surface); box-shadow: none; }
   .card-hdr { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 11px; flex-wrap: wrap; }
-  .card-title { font-size: 0.9rem; font-weight: 800; color: var(--cyan); text-transform: uppercase; letter-spacing: 0.05em; }
+  .card-title { font-size: 0.9rem; font-weight: 800; color: var(--gold); text-transform: uppercase; letter-spacing: 0.06em; display: flex; align-items: center; gap: 7px; }
+  .card-title::before {
+    content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--cyan);
+    box-shadow: 0 0 8px var(--cyan); flex-shrink: 0;
+  }
+  body.theme-classic .card-title { color: var(--cyan); letter-spacing: 0.05em; }
+  body.theme-classic .card-title::before { display: none; }
   .badge {
     font-size: 0.74rem; font-weight: 700; padding: 3px 9px; border-radius: 999px;
     background: var(--surface2); border: 1px solid var(--border); color: var(--muted);
@@ -1959,23 +2009,29 @@ HUB_HTML = r"""<!DOCTYPE html>
   .metrics-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
   @media (min-width: 640px) { .metrics-grid { grid-template-columns: repeat(4, 1fr); } }
   .metric-box {
-    background: var(--surface2); border: 1px solid var(--border); border-radius: 12px; padding: 11px 12px;
+    background: var(--surface2); border: 1px solid var(--border); border-top: 2px solid rgba(56, 189, 248, 0.55);
+    border-radius: 12px; padding: 11px 12px;
   }
-  .metric-box .k { font-size: 0.73rem; color: var(--muted); font-weight: 700; text-transform: uppercase; }
-  .metric-box .v { font-size: 1.3rem; font-weight: 800; margin-top: 3px; }
+  body.theme-classic .metric-box { border-top: 1px solid var(--border); }
+  .metric-box .k { font-size: 0.73rem; color: #FCD34D; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+  body.theme-classic .metric-box .k { color: var(--muted); letter-spacing: 0; }
+  .metric-box .v { font-size: 1.3rem; font-weight: 800; margin-top: 3px; color: #E0F2FE; }
+  body.theme-classic .metric-box .v { color: var(--text); }
   .metric-box .s { font-size: 0.74rem; color: var(--muted); margin-top: 2px; }
 
   /* App Launcher Tiles */
   .apps-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
   @media (min-width: 640px) { .apps-grid { grid-template-columns: repeat(4, 1fr); } }
   .app-tile {
-    background: linear-gradient(160deg, #131D33, #0D1424); border: 1px solid var(--border);
+    background: linear-gradient(160deg, #210F16, #10080D); border: 1px solid var(--border);
     border-radius: 14px; padding: 13px; display: flex; flex-direction: column; gap: 5px;
-    transition: transform 0.12s, border-color 0.12s;
+    transition: transform 0.12s, border-color 0.12s, box-shadow 0.12s;
   }
-  .app-tile:hover { border-color: var(--cyan); transform: translateY(-2px); }
+  body.theme-classic .app-tile { background: linear-gradient(160deg, #131D33, #0D1424); }
+  .app-tile:hover { border-color: var(--cyan); box-shadow: 0 0 14px rgba(56, 189, 248, 0.2); transform: translateY(-2px); }
   .app-tile .ic { font-size: 1.55rem; }
-  .app-tile .nm { font-size: 0.92rem; font-weight: 800; }
+  .app-tile .nm { font-size: 0.92rem; font-weight: 800; color: #FEF08A; }
+  body.theme-classic .app-tile .nm { color: var(--text); }
   .app-tile .ds { font-size: 0.74rem; color: var(--muted); }
 
   /* Buttons & Inputs */
@@ -1993,14 +2049,15 @@ HUB_HTML = r"""<!DOCTYPE html>
   .btn-cyan { background: #0C2A44; border-color: var(--cyan); color: #7DD3FC; }
   .btn-green { background: #0D2F1C; border-color: var(--green); color: #86EFAC; }
   .btn-amber { background: #362208; border-color: var(--amber); color: #FDE68A; }
-  .btn-red { background: #3B1014; border-color: var(--red); color: #FCA5A5; }
+  .btn-red { background: #450D14; border-color: var(--red); color: #FCA5A5; }
   .btn-purple { background: #2B1245; border-color: var(--purple); color: #E9D5FF; }
 
   .in-row { display: flex; gap: 8px; flex-wrap: wrap; }
   input[type="text"], select {
-    flex: 1; min-width: 150px; background: #080D18; border: 1px solid var(--border); color: var(--text);
+    flex: 1; min-width: 150px; background: #0A0609; border: 1px solid var(--border); color: var(--text);
     border-radius: 10px; padding: 10px 12px; font-size: 0.88rem; outline: none;
   }
+  body.theme-classic input[type="text"], body.theme-classic select { background: #080D18; }
   input[type="text"]:focus { border-color: var(--cyan); }
   input[type="range"] { width: 100%; accent-color: var(--cyan); height: 24px; cursor: pointer; }
 
@@ -2017,9 +2074,10 @@ HUB_HTML = r"""<!DOCTYPE html>
   .dot.off { background: var(--red); box-shadow: 0 0 8px rgba(239, 68, 68, 0.7); }
   .svc-name { font-size: 0.88rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .mini-btn {
-    background: #0B1220; border: 1px solid var(--border); color: var(--muted);
+    background: #140A0E; border: 1px solid var(--border); color: var(--muted);
     border-radius: 8px; padding: 5px 9px; font-size: 0.74rem; font-weight: 700; cursor: pointer;
   }
+  body.theme-classic .mini-btn { background: #0B1220; }
   .mini-btn:hover { color: var(--cyan); border-color: var(--cyan); }
 
   /* Movies List */
@@ -2044,11 +2102,12 @@ HUB_HTML = r"""<!DOCTYPE html>
   .q-dom.blk { color: #FCA5A5; }
   .q-dom.alw { color: #CBD5E1; }
   pre.ai-box {
-    background: #070B14; border: 1px solid var(--border); border-radius: 12px;
+    background: #090507; border: 1px solid var(--border); border-radius: 12px;
     padding: 12px; font-size: 0.8rem; line-height: 1.5; color: #E2E8F0;
     white-space: pre-wrap; word-break: break-word; max-height: 340px; overflow-y: auto;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
+  body.theme-classic pre.ai-box { background: #070B14; }
 
   /* Clean Update Buffer & Release Notes */
   .upd-prog-wrap { background: var(--surface2); border: 1px solid var(--border); border-radius: 12px; padding: 11px 12px; margin-bottom: 10px; }
@@ -2061,11 +2120,13 @@ HUB_HTML = r"""<!DOCTYPE html>
   .upd-bar-bg { width: 100%; height: 8px; background: #070B14; border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
   .upd-bar-fill {
     height: 100%; width: 0%; border-radius: 999px; transition: width 0.45s ease;
-    background: linear-gradient(90deg, #0284C7, #38BDF8, #22C55E, #38BDF8);
+    background: linear-gradient(90deg, #DC2626, #F59E0B, #38BDF8, #F59E0B);
     background-size: 200% 100%; animation: updShimmer 1.6s linear infinite;
   }
+  body.theme-classic .upd-bar-fill { background: linear-gradient(90deg, #0284C7, #38BDF8, #22C55E, #38BDF8); background-size: 200% 100%; }
   @keyframes updShimmer { 0% { background-position: 0% 0%; } 100% { background-position: 200% 0%; } }
-  .feat-box { background: rgba(15, 23, 42, 0.72); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; margin-bottom: 10px; }
+  .feat-box { background: rgba(20, 10, 14, 0.8); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; margin-bottom: 10px; }
+  body.theme-classic .feat-box { background: rgba(15, 23, 42, 0.72); }
   .feat-hdr { font-size: 0.76rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.05em; color: #86EFAC; margin-bottom: 6px; }
   .feat-list { list-style: none; display: flex; flex-direction: column; gap: 5px; }
   .feat-list li { font-size: 0.82rem; color: #E2E8F0; line-height: 1.4; display: flex; gap: 7px; align-items: flex-start; }
@@ -2076,24 +2137,26 @@ HUB_HTML = r"""<!DOCTYPE html>
   /* Toast */
   #toast {
     position: fixed; bottom: 80px; left: 50%; transform: translateX(-50%); z-index: 99;
-    background: #0F172A; border: 1.5px solid var(--cyan); color: #7DD3FC;
+    background: #14090D; border: 1.5px solid #FACC15; color: #7DD3FC;
     padding: 9px 18px; border-radius: 999px; font-size: 0.86rem; font-weight: 700;
     opacity: 0; pointer-events: none; transition: opacity 0.2s; max-width: 92vw; text-align: center;
   }
+  body.theme-classic #toast { background: #0F172A; border-color: var(--cyan); }
   #toast.show { opacity: 1; }
 </style>
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="brand-icon">VH</div>
+      <div class="brand-icon" id="brandArc">MK85</div>
       <div>
         <h1>VickyHome Hub</h1>
-        <small id="subHost">Connecting...</small>
+        <small id="subHost">J.A.R.V.I.S. • Connecting...</small>
       </div>
     </div>
     <div class="top-right">
       <span class="score-pill" id="scorePill">Health --</span>
+      <button class="icon-btn stark-btn" id="btnUiTheme" onclick="toggleHubUiTheme()" title="Switch Iron Man Stark HUD / Classic">&#9889; Stark HUD</button>
       <button class="icon-btn" onclick="refreshAll(true)">Refresh</button>
     </div>
   </header>
@@ -2275,6 +2338,7 @@ HUB_HTML = r"""<!DOCTYPE html>
         <div class="card-hdr"><div class="card-title">Brightness &amp; Color Theme</div><span class="badge" id="brVal">100%</span></div>
         <input type="range" id="brSlider" min="20" max="100" value="100" oninput="document.getElementById('brVal').textContent=this.value+'%'" onchange="dashAct('brightness',{level:Number(this.value)/100})" />
         <div class="btn-row" style="margin-top:10px;">
+          <button class="btn btn-red" onclick="dashAct('theme',{theme:'ironman'})">&#9889; Iron Man</button>
           <button class="btn" onclick="dashAct('theme',{theme:'auto'})">Auto</button>
           <button class="btn" onclick="dashAct('theme',{theme:'day'})">Day</button>
           <button class="btn" onclick="dashAct('theme',{theme:'evening'})">Evening</button>
@@ -3315,6 +3379,24 @@ HUB_HTML = r"""<!DOCTYPE html>
     const res = await apiPost("/api/presence/test_welcome", { name: first });
     showToast(res.status || res.error || "Sent");
   }
+
+  function applyHubUiTheme(mode) {
+    const isClassic = (mode === "classic");
+    document.body.classList.toggle("theme-classic", isClassic);
+    const btn = document.getElementById("btnUiTheme");
+    const arc = document.getElementById("brandArc");
+    if (btn) btn.innerHTML = isClassic ? "&#9889; Iron Man" : "&#9889; Stark HUD";
+    if (arc) arc.textContent = isClassic ? "VH" : "MK85";
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", isClassic ? "#060912" : "#080406");
+  }
+  function toggleHubUiTheme() {
+    const next = document.body.classList.contains("theme-classic") ? "ironman" : "classic";
+    try { localStorage.setItem("vh_ui_theme", next); } catch (e) {}
+    applyHubUiTheme(next);
+    showToast(next === "classic" ? "Switched to Classic Hub UI" : "Mark-85 Stark HUD Activated");
+  }
+  applyHubUiTheme((function () { try { return localStorage.getItem("vh_ui_theme") || "ironman"; } catch (e) { return "ironman"; } })());
 
   refreshAll(false);
   loadPresence();
