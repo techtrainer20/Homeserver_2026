@@ -1028,6 +1028,154 @@ class TestFullStackV19(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_hub_security_cam_live_snap_and_timeline(self):
+        hub = _load_module("hub_snap_test", REPO_ROOT / "hub" / "vickyhome-hub.py")
+        td = Path(tempfile.mkdtemp(prefix="hub_sec_snap_"))
+        prev_work = self.bot.SECURITY_WORK_DIR
+        prev_state = self.bot.SECURITY_STATE_PATH
+        prev_log = self.bot.SECURITY_LOG_PATH
+        prev_snap = self.bot.SECURITY_SNAP_DIR
+        try:
+            self.bot.SECURITY_WORK_DIR = str(td)
+            self.bot.SECURITY_STATE_PATH = str(td / "security_state.json")
+            self.bot.SECURITY_LOG_PATH = str(td / "security_events.log")
+            self.bot.SECURITY_SNAP_DIR = str(td / "security_snaps")
+
+            # Seed 14 alert event snapshots and verify retention prunes to 12
+            saved_names = []
+            for i in range(14):
+                fn = f"evt_20261227_1200{i:02d}_000.jpg"
+                saved = self.bot._save_security_snapshot_file(fn, f"JPEG_EVT_{i}".encode("ascii"), keep_events=12)
+                self.assertEqual(saved, fn)
+                saved_names.append(fn)
+                self.bot._append_security_event(
+                    "PERSON" if i % 2 == 0 else "MOTION",
+                    f"test detail {i}",
+                    snapshot_sent=True,
+                    clip_sec=4.0,
+                    snap_file=fn,
+                )
+            evt_on_disk = sorted(p.name for p in Path(self.bot.SECURITY_SNAP_DIR).glob("evt_*.jpg"))
+            self.assertEqual(len(evt_on_disk), 12)
+            self.assertNotIn(saved_names[0], evt_on_disk)
+            self.assertIn(saved_names[-1], evt_on_disk)
+
+            class _SnapMon(self.bot.SecurityMonitor):
+                def __init__(self):
+                    super().__init__()
+                    self.fail_next = False
+                    self.calls = 0
+
+                def capture_instant_snapshot(self, _cfg):
+                    self.calls += 1
+                    if self.fail_next:
+                        return None, "Webcam busy (test)"
+                    return b"\xff\xd8\xff\xe0MANUAL_LIVE_SNAP", None
+
+            mon = _SnapMon()
+            sec_cfg = {"SEC_API_TOKEN": "SEC_SNAP_TOK"}
+            sec_srv = self.bot._ThreadingSecServer(
+                ("127.0.0.1", 0),
+                self.bot.make_security_api_handler(sec_cfg, "", "", monitor=mon),
+            )
+            sec_port = sec_srv.server_address[1]
+            threading.Thread(target=sec_srv.serve_forever, daemon=True).start()
+
+            tg_conf_f = td / "tgbot.conf"
+            tg_conf_f.write_text("SEC_API_TOKEN=SEC_SNAP_TOK\n", encoding="utf-8")
+            dash_cfg_f = td / "dash.json"
+            dash_cfg_f.write_text(json.dumps({"phone_control": {"token": "TEST_SECRET_TOKEN_19"}}), encoding="utf-8")
+
+            backend = hub.HubBackend(
+                {
+                    "HOST": "127.0.0.1",
+                    "PORT": "0",
+                    "DASH_URL": self.base_url,
+                    "CINEMA_URL": self.cin_url,
+                    "ADGUARD_URL": "http://127.0.0.1:9",
+                    "SEC_API_URL": f"http://127.0.0.1:{sec_port}",
+                    "LAN_ONLY": "1",
+                },
+                dash_conf_path=str(dash_cfg_f),
+                presence_path=str(td / "presence.json"),
+                presence_settings_path=str(td / "presence_settings.json"),
+                events_path=str(td / "events.json"),
+                healer_conf_path=str(td / "no_healer.conf"),
+                tgbot_conf_path=str(tg_conf_f),
+            )
+            hub_srv = hub._ThreadingHubServer(("127.0.0.1", 0), hub.make_hub_handler(backend))
+            hub_url = f"http://127.0.0.1:{hub_srv.server_address[1]}"
+            threading.Thread(target=hub_srv.serve_forever, daemon=True).start()
+            try:
+                # 1. Hub HTML contains Security Cam Live Snap & Timeline UI controls
+                c_html, _, b_html = self._req("/", base=hub_url, token=None)
+                self.assertEqual(c_html, 200)
+                html_txt = b_html.decode("utf-8")
+                self.assertIn("Security Cam Live Snap", html_txt)
+                self.assertIn("Take Snapshot", html_txt)
+                self.assertIn("secTimeline", html_txt)
+
+                # 2. Status returns newest-first recent_events & pruned snap_file cleanup
+                c_st, _, b_st = self._req("/api/security/status", base=hub_url, token=None)
+                self.assertEqual(c_st, 200)
+                st = json.loads(b_st.decode("utf-8"))
+                self.assertEqual(len(st["recent_events"]), 12)
+                self.assertEqual(st["recent_events"][0]["snap_file"], saved_names[-1])
+                self.assertEqual(st["latest_snapshot"]["file"], saved_names[-1])
+
+                # 3. 1-tap Take Snapshot triggers POST /api/security/snapshot and serves image/jpeg
+                c_cap, _, b_cap = self._req("/api/security/snapshot", method="POST", body={}, base=hub_url, token=None)
+                self.assertEqual(c_cap, 200)
+                cap = json.loads(b_cap.decode("utf-8"))
+                self.assertTrue(cap["ok"])
+                self.assertEqual(cap["file"], "latest_manual.jpg")
+                self.assertEqual(mon.calls, 1)
+
+                c_img, h_img, b_img = self._req("/api/security/snap/latest_manual.jpg", base=hub_url, token=None)
+                self.assertEqual(c_img, 200)
+                self.assertEqual(h_img.get("Content-Type"), "image/jpeg")
+                self.assertEqual(b_img, b"\xff\xd8\xff\xe0MANUAL_LIVE_SNAP")
+
+                # Event thumbnail also reachable via Hub proxy
+                c_ev, _, b_ev = self._req(f"/api/security/snap/{saved_names[-1]}", base=hub_url, token=None)
+                self.assertEqual(c_ev, 200)
+                self.assertEqual(b_ev, b"JPEG_EVT_13")
+
+                # 4. Path traversal / bad filename rejected cleanly
+                with self.assertRaises(urllib.error.HTTPError) as ctx_trav:
+                    self._req("/api/security/snap/..%2Fetc%2Fpasswd", base=hub_url, token=None)
+                self.assertEqual(ctx_trav.exception.code, 400)
+                ctx_trav.exception.close()
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx_badext:
+                    self._req("/api/security/snap/evil.png", base=hub_url, token=None)
+                self.assertEqual(ctx_badext.exception.code, 400)
+                ctx_badext.exception.close()
+
+                # Direct bot endpoint enforces auth + traversal rejection
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bot_auth:
+                    self._req("/api/security/snap/latest_manual.jpg", base=f"http://127.0.0.1:{sec_port}", token="WRONG")
+                self.assertEqual(ctx_bot_auth.exception.code, 403)
+                ctx_bot_auth.exception.close()
+
+                # 5. Camera failure surfaces 409 JSON error cleanly
+                mon.fail_next = True
+                with self.assertRaises(urllib.error.HTTPError) as ctx_fail:
+                    self._req("/api/security/snapshot", method="POST", body={}, base=hub_url, token=None)
+                self.assertEqual(ctx_fail.exception.code, 409)
+                ctx_fail.exception.close()
+            finally:
+                hub_srv.shutdown()
+                hub_srv.server_close()
+                sec_srv.shutdown()
+                sec_srv.server_close()
+        finally:
+            self.bot.SECURITY_WORK_DIR = prev_work
+            self.bot.SECURITY_STATE_PATH = prev_state
+            self.bot.SECURITY_LOG_PATH = prev_log
+            self.bot.SECURITY_SNAP_DIR = prev_snap
+            shutil.rmtree(td, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
