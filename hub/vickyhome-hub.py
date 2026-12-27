@@ -19,6 +19,8 @@ import ipaddress
 import json
 import os
 import re
+import shlex
+import shutil
 import signal
 import socket
 import socketserver
@@ -53,6 +55,7 @@ PRESENCE_PATH = "/etc/vickyhome-presence.json"
 PRESENCE_SETTINGS_PATH = "/etc/vickyhome-presence-settings.json"
 HEALER_BIN = "/usr/local/bin/vickyhome-ai-healer.py"
 HEALER_STATE = "/var/lib/vickyhome-ai-healer/state.json"
+UPDATE_LOG_PATH = "/var/log/vickyhome-update.log"
 
 ALLOWED_RESTART_SERVICES = (
     "AdGuardHome",
@@ -201,6 +204,8 @@ class HubBackend:
         events_path=EVENTS_PATH,
         healer_conf_path=HEALER_CONF_PATH,
         tgbot_conf_path=TGBOT_CONF_PATH,
+        repo_dir=None,
+        update_log_path=UPDATE_LOG_PATH,
     ):
         self.cfg = dict(cfg)
         self.dash_conf_path = dash_conf_path
@@ -211,6 +216,9 @@ class HubBackend:
         self.events_path = events_path
         self.healer_conf_path = healer_conf_path
         self.tgbot_conf_path = tgbot_conf_path
+        self.repo_dir_override = repo_dir
+        self.update_log_path = update_log_path
+        self._update_lock = threading.Lock()
         self.dash_url = self.cfg.get("DASH_URL", "http://127.0.0.1:8765").rstrip("/")
         self.cinema_url = self.cfg.get("CINEMA_URL", "http://127.0.0.1:8096").rstrip("/")
         self.adguard_url = self.cfg.get("ADGUARD_URL", "http://127.0.0.1:8081").rstrip("/")
@@ -562,6 +570,151 @@ class HubBackend:
             res, err = self.cinema_cmd("refresh_posters")
             return (res is not None), (res.get("status", "Posters refreshed") if res else f"Cinema error: {err}")
         return False, "Unknown maintenance task"
+
+    # ---------- Safe 1-Click Server Update (preserves /etc secrets & ~/dashboard_config.json) ----------
+    def find_repo_dir(self):
+        cands = []
+        for raw in (
+            self.repo_dir_override,
+            self.cfg.get("REPO_DIR"),
+            "/home/vicky/Homeserver_2026",
+            "/home/vicky/homeserver_2026",
+            "/home/vicky/vickyhome-cinema",
+            "/opt/Homeserver_2026",
+            "/opt/homeserver_2026",
+            "/root/Homeserver_2026",
+            "/root/homeserver_2026",
+        ):
+            p = str(raw or "").strip()
+            if p and p not in cands:
+                cands.append(p)
+        for p in cands:
+            if os.path.isdir(os.path.join(p, ".git")) and os.path.isfile(os.path.join(p, "scripts", "update.sh")):
+                return p
+        return ""
+
+    def _is_update_running(self):
+        rc, st, _ = run_cmd(["systemctl", "is-active", "vickyhome-web-update.service"], timeout=2)
+        if rc == 0 and st in ("active", "activating"):
+            return True
+        rc_p, out_p, _ = run_cmd(["pgrep", "-f", "scripts/update.sh"], timeout=2)
+        return (rc_p == 0 and bool(out_p))
+
+    def _read_update_log(self, max_lines=45):
+        try:
+            if self.update_log_path and os.path.isfile(self.update_log_path):
+                with open(self.update_log_path, "r", encoding="utf-8", errors="replace") as f:
+                    lines = f.read().splitlines()
+                return "\n".join(lines[-max_lines:])
+        except Exception:
+            pass
+        return ""
+
+    def get_update_status(self, fetch=False):
+        repo = self.find_repo_dir()
+        running = self._is_update_running()
+        log_tail = self._read_update_log()
+        if not repo:
+            return {
+                "ok": False,
+                "repo_found": False,
+                "running": running,
+                "update_available": False,
+                "behind": 0,
+                "log_tail": log_tail,
+                "error": "Cloned repo not found (expected ~/Homeserver_2026 or REPO_DIR in /etc/vickyhome-hub.conf)",
+            }
+
+        git_base = ["git", "-c", f"safe.directory={repo}", "-C", repo]
+        fetch_err = ""
+        if fetch:
+            rc_f, _, err_f = run_cmd(git_base + ["fetch", "origin", "--quiet"], timeout=18)
+            if rc_f != 0:
+                fetch_err = err_f or "git fetch failed"
+
+        _, branch, _ = run_cmd(git_base + ["rev-parse", "--abbrev-ref", "HEAD"], timeout=4)
+        branch = branch or "main"
+        _, local_sha, _ = run_cmd(git_base + ["rev-parse", "--short", "HEAD"], timeout=4)
+        _, local_msg, _ = run_cmd(git_base + ["log", "-1", "--format=%s"], timeout=4)
+
+        rc_u, upstream, _ = run_cmd(git_base + ["rev-parse", "--abbrev-ref", "@{u}"], timeout=4)
+        if rc_u != 0 or not upstream:
+            upstream = f"origin/{branch}"
+
+        behind = 0
+        rc_c, cnt_out, _ = run_cmd(git_base + ["rev-list", "--count", f"HEAD..{upstream}"], timeout=4)
+        if rc_c == 0 and cnt_out.isdigit():
+            behind = int(cnt_out)
+
+        _, remote_sha, _ = run_cmd(git_base + ["rev-parse", "--short", upstream], timeout=4)
+        _, remote_msg, _ = run_cmd(git_base + ["log", "-1", "--format=%s", upstream], timeout=4)
+
+        return {
+            "ok": not bool(fetch_err),
+            "repo_found": True,
+            "repo_dir": repo,
+            "branch": branch,
+            "local_sha": local_sha or "--",
+            "local_msg": local_msg or "",
+            "remote_sha": remote_sha or local_sha or "--",
+            "remote_msg": remote_msg or local_msg or "",
+            "behind": behind,
+            "update_available": behind > 0,
+            "running": running,
+            "fetch_error": fetch_err,
+            "log_tail": log_tail,
+        }
+
+    def start_server_update(self):
+        with self._update_lock:
+            repo = self.find_repo_dir()
+            if not repo:
+                return False, "Cloned repo not found (set REPO_DIR in /etc/vickyhome-hub.conf)"
+            if self._is_update_running():
+                return False, "Update already running in background"
+
+            upd_script = os.path.join(repo, "scripts", "update.sh")
+            rc_chk, _, err_chk = run_cmd(["bash", "-n", upd_script], timeout=5)
+            if rc_chk != 0:
+                return False, f"Update script syntax check failed: {err_chk}"
+
+            try:
+                log_dir = os.path.dirname(self.update_log_path)
+                if log_dir:
+                    os.makedirs(log_dir, exist_ok=True)
+                with open(self.update_log_path, "w", encoding="utf-8") as lf:
+                    lf.write(f"[{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Starting safe update from {repo}...\n")
+            except Exception:
+                pass
+
+            shell_cmd = f"bash {shlex.quote(upd_script)} >> {shlex.quote(self.update_log_path)} 2>&1"
+            if shutil.which("systemd-run"):
+                rc, _, err = run_cmd(
+                    [
+                        "systemd-run",
+                        "--unit=vickyhome-web-update",
+                        "--collect",
+                        "--property=Type=oneshot",
+                        "/bin/bash",
+                        "-c",
+                        shell_cmd,
+                    ],
+                    timeout=8,
+                )
+                if rc == 0:
+                    return True, "Safe update started! Configs backed up, syntax checked & services restarting..."
+                return False, f"Failed to launch updater: {err}"
+
+            try:
+                subprocess.Popen(
+                    ["/bin/bash", "-c", shell_cmd],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return True, "Safe update started in background!"
+            except Exception as e:
+                return False, f"Failed to launch updater: {e}"
 
     # ---------- Wi-Fi Control (nmcli, never touches wired enp2s0) ----------
     def _find_wifi_dev(self):
@@ -2066,6 +2219,21 @@ HUB_HTML = r"""<!DOCTYPE html>
     <!-- ==================== 6. TOOLS TAB ==================== -->
     <section id="tab-tools" class="tab-pane">
       <div class="card">
+        <div class="card-hdr">
+          <div class="card-title">&#128260; Server Software Update</div>
+          <span class="badge" id="updBadge">Not checked</span>
+        </div>
+        <div id="updInfo" style="font-size:0.82rem;color:#CBD5E1;line-height:1.5;margin-bottom:10px;">
+          Checks GitHub safely. Never touches your <code>/etc/</code> secrets, presence roster, or <code>dashboard_config.json</code>.
+        </div>
+        <div class="btn-grid-2" style="margin-bottom:10px;">
+          <button class="btn btn-cyan" onclick="loadUpdateStatus(true)">Check Updates</button>
+          <button class="btn btn-green" id="btnRunUpd" onclick="runServerUpdate()">Update Server Now</button>
+        </div>
+        <pre class="ai-box" id="updLog" style="display:none;max-height:200px;"></pre>
+      </div>
+
+      <div class="card">
         <div class="card-hdr"><div class="card-title">Safe 1-Tap Maintenance</div></div>
         <div class="btn-grid-3">
           <button class="btn btn-cyan" onclick="runMaint('clear_caches')">Clear RAM Caches</button>
@@ -2136,6 +2304,7 @@ HUB_HTML = r"""<!DOCTYPE html>
     if (pane) pane.classList.add("active");
     if (name === "cinema" && !allMovies.length) loadMovies();
     if (name === "connect") { loadWifiStatus(); loadBtStatus(); }
+    if (name === "tools") { loadUpdateStatus(false); }
   }
 
   // ---------- Wi-Fi & Bluetooth UI Helpers ----------
@@ -2401,6 +2570,99 @@ HUB_HTML = r"""<!DOCTYPE html>
       showToast(res.status || res.error || "Done");
       setTimeout(() => refreshAll(false), 800);
     } catch (e) { showToast("Maintenance failed"); }
+  }
+
+  let updPollT = null;
+  async function loadUpdateStatus(doFetch) {
+    const bdg = document.getElementById("updBadge");
+    const info = document.getElementById("updInfo");
+    const logEl = document.getElementById("updLog");
+    if (doFetch) bdg.textContent = "Checking...";
+    try {
+      const r = await fetch("/api/update/status" + (doFetch ? "?fetch=1" : ""));
+      const u = await r.json();
+      if (!u.repo_found) {
+        bdg.textContent = "No Repo";
+        bdg.className = "badge amber";
+        info.textContent = u.error || "Repo folder not found.";
+        return;
+      }
+      if (u.running) {
+        bdg.textContent = "Updating...";
+        bdg.className = "badge amber";
+      } else if (u.update_available) {
+        bdg.textContent = u.behind + " update" + (u.behind > 1 ? "s" : "") + " ready";
+        bdg.className = "badge amber";
+      } else {
+        bdg.textContent = "Up to date";
+        bdg.className = "badge ok";
+      }
+      let msg = "Branch: " + u.branch + " (" + u.local_sha + ") • " + (u.local_msg || "");
+      if (u.update_available) {
+        msg += "\nLatest on GitHub: " + u.remote_sha + " — " + (u.remote_msg || "");
+      }
+      if (u.fetch_error) msg += "\nFetch note: " + u.fetch_error;
+      info.innerHTML = esc(msg).replace(/\n/g, "<br>");
+      if (u.log_tail) {
+        logEl.style.display = "block";
+        logEl.textContent = u.log_tail;
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+      if (u.running && !updPollT) {
+        updPollT = setTimeout(() => { updPollT = null; loadUpdateStatus(false); }, 2500);
+      }
+    } catch (e) {
+      if (updPollT) return;
+      bdg.textContent = "Reconnecting...";
+      bdg.className = "badge amber";
+    }
+  }
+
+  async function runServerUpdate() {
+    if (!confirm("Update server now?\n\nThis backs up your configs & binaries first, checks syntax, pulls latest code, and restarts services safely.")) return;
+    const btn = document.getElementById("btnRunUpd");
+    const logEl = document.getElementById("updLog");
+    btn.disabled = true;
+    btn.textContent = "Updating...";
+    logEl.style.display = "block";
+    logEl.textContent = "Starting safe server update...";
+    try {
+      const res = await apiPost("/api/update/run", {});
+      showToast(res.status || res.error || "Update started");
+      if (res.ok) {
+        let tries = 0;
+        const poll = async () => {
+          tries += 1;
+          try {
+            const r = await fetch("/api/update/status");
+            const u = await r.json();
+            if (u.log_tail) {
+              logEl.textContent = u.log_tail;
+              logEl.scrollTop = logEl.scrollHeight;
+            }
+            if (!u.running && tries > 2) {
+              btn.disabled = false;
+              btn.textContent = "Update Server Now";
+              loadUpdateStatus(false);
+              showToast("Server updated!");
+              return;
+            }
+          } catch (e) {
+            logEl.textContent += "\nRestarting VickyHome Hub service...";
+          }
+          if (tries < 30) setTimeout(poll, 2000);
+          else { btn.disabled = false; btn.textContent = "Update Server Now"; }
+        };
+        setTimeout(poll, 1500);
+      } else {
+        btn.disabled = false;
+        btn.textContent = "Update Server Now";
+      }
+    } catch (e) {
+      btn.disabled = false;
+      btn.textContent = "Update Server Now";
+      showToast("Update request failed");
+    }
   }
 
   function renderOverview(d) {
@@ -3229,6 +3491,11 @@ def make_hub_handler(backend):
             if path == "/api/security/status":
                 self._send_json(backend.security_status())
                 return
+            if path == "/api/update/status":
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                do_fetch = (q.get("fetch") or ["0"])[0] in ("1", "true", "yes")
+                self._send_json(backend.get_update_status(fetch=do_fetch))
+                return
             self._send_json({"error": "Not found"}, status=404)
 
         def do_POST(self):
@@ -3332,6 +3599,10 @@ def make_hub_handler(backend):
             if path == "/api/security/disarm":
                 ok, msg, _ = backend.security_disarm(reason=str(data.get("reason") or "hub"), who=str(data.get("who") or ""))
                 self._send_json({"ok": ok, "armed": False, "status": msg}, status=200 if ok else 502)
+                return
+            if path == "/api/update/run":
+                ok, msg = backend.start_server_update()
+                self._send_json({"ok": ok, "status": msg}, status=200 if ok else 409)
                 return
             self._send_json({"error": "Not found"}, status=404)
 

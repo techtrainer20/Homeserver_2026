@@ -52,7 +52,12 @@ echo "============================================================"
 
 if [ "$MODE" != "--no-pull" ] && [ -d "${REPO_DIR}/.git" ]; then
     echo "[1/5] Pulling latest changes from Git..."
-    git -C "$REPO_DIR" pull --ff-only
+    REPO_OWNER="$(stat -c '%U' "${REPO_DIR}" 2>/dev/null || echo "${TARGET_USER}")"
+    if [ "${REPO_OWNER}" != "root" ] && id "${REPO_OWNER}" >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1; then
+        runuser -u "${REPO_OWNER}" -- git -C "$REPO_DIR" pull --ff-only
+    else
+        git -c "safe.directory=${REPO_DIR}" -C "$REPO_DIR" pull --ff-only
+    fi
 else
     echo "[1/5] Skipping git pull."
 fi

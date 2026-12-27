@@ -663,7 +663,7 @@ class TestFullStackV19(unittest.TestCase):
             c_h, _, b_h = self._req("/", base=hub_url, token=None)
             self.assertEqual(c_h, 200)
             txt = b_h.decode("utf-8")
-            for marker in ("VickyHome Hub", "2027 Fireworks", "4K Clarity", "Free AI Audit", "Block Forever", "Wi-Fi Manager", "Bluetooth Manager", "AI Morning Anchor", "Who's Home Arrival Board", "4K Projector Ambient Lounge", "Auto-Arm:", "Arm Security", "Disarm Security"):
+            for marker in ("VickyHome Hub", "2027 Fireworks", "4K Clarity", "Free AI Audit", "Block Forever", "Wi-Fi Manager", "Bluetooth Manager", "AI Morning Anchor", "Who's Home Arrival Board", "4K Projector Ambient Lounge", "Auto-Arm:", "Arm Security", "Disarm Security", "Server Software Update", "Check Updates", "Update Server Now"):
                 self.assertIn(marker, txt)
 
             # 4K Projector Ambient Lounge page (/ambient)
@@ -895,6 +895,63 @@ class TestFullStackV19(unittest.TestCase):
             hub_srv.server_close()
             sec_srv.shutdown()
             sec_srv.server_close()
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_hub_one_click_server_updater(self):
+        import subprocess
+        hub = _load_module("hub_upd_test", REPO_ROOT / "hub" / "vickyhome-hub.py")
+        td = Path(tempfile.mkdtemp(prefix="hub_upd_"))
+        bare_repo = td / "origin.git"
+        work_repo = td / "work"
+        local_repo = td / "server_repo"
+        try:
+            subprocess.run(["git", "init", "--bare", str(bare_repo)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "clone", str(bare_repo), str(work_repo)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "-C", str(work_repo), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(work_repo), "config", "user.email", "test@example.com"], check=True)
+            (work_repo / "scripts").mkdir()
+            (work_repo / "scripts" / "update.sh").write_text("#!/bin/bash\necho OK\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work_repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(work_repo), "commit", "-m", "Initial commit"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "-C", str(work_repo), "push", "origin", "HEAD:main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "-C", str(bare_repo), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+
+            # Server clones repo at commit 1
+            subprocess.run(["git", "clone", str(bare_repo), str(local_repo)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            # Push commit 2 to origin so server is 1 commit behind
+            (work_repo / "scripts" / "update.sh").write_text("#!/bin/bash\necho UPDATED\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work_repo), "commit", "-am", "Auto security update"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "-C", str(work_repo), "push", "origin", "HEAD:main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            backend = hub.HubBackend(
+                {"HOST": "127.0.0.1", "PORT": "0", "LAN_ONLY": "1"},
+                repo_dir=str(local_repo),
+                update_log_path=str(td / "upd.log"),
+            )
+            srv = hub._ThreadingHubServer(("127.0.0.1", 0), hub.make_hub_handler(backend))
+            hub_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                c_st, _, b_st = self._req("/api/update/status?fetch=1", base=hub_url, token=None)
+                self.assertEqual(c_st, 200)
+                st = json.loads(b_st.decode("utf-8"))
+                self.assertTrue(st["repo_found"])
+                self.assertTrue(st["update_available"])
+                self.assertEqual(st["behind"], 1)
+                self.assertIn("Auto security update", st["remote_msg"])
+
+                # Missing repo returns clean 409 error on update run
+                backend.repo_dir_override = str(td / "missing_repo")
+                backend.find_repo_dir = lambda: ""
+                with self.assertRaises(urllib.error.HTTPError) as ctx_miss:
+                    self._req("/api/update/run", method="POST", body={}, base=hub_url, token=None)
+                self.assertEqual(ctx_miss.exception.code, 409)
+                ctx_miss.exception.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
             shutil.rmtree(td, ignore_errors=True)
 
 
