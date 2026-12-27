@@ -1447,6 +1447,35 @@ class HubBackend:
         retryable = (code == 0 or code >= 500)
         return False, msg, retryable
 
+    def _sec_api_raw(self, path, timeout=10):
+        url = f"{self.sec_api_url}{path}"
+        hdrs = {"Connection": "close"}
+        tok = self._sec_api_token()
+        if tok:
+            hdrs["X-Sec-Token"] = tok
+        req = urllib.request.Request(url, headers=hdrs, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read(), 200, None
+        except urllib.error.HTTPError as e:
+            return None, e.code, f"HTTP {e.code}"
+        except Exception as e:
+            return None, 502, str(e)[:120]
+
+    def security_snapshot_capture(self):
+        data, code, err = self._sec_api_call("POST", "/api/security/snapshot", payload={}, timeout=15)
+        if data is not None and data.get("ok"):
+            return True, data, 200
+        msg = (data or {}).get("error") or (data or {}).get("status") or err or "Could not capture snapshot"
+        status = code if (code and 400 <= code < 600) else 502
+        return False, {"ok": False, "error": msg}, status
+
+    def security_snapshot_image(self, filename):
+        fname = str(filename or "").strip()
+        if not fname or ".." in fname or "/" in fname or "\\" in fname or not re.match(r"^[A-Za-z0-9_.-]+\.jpg$", fname):
+            return None, 400, "Invalid snapshot filename"
+        return self._sec_api_raw(f"/api/security/snap/{urllib.parse.quote(fname, safe='')}", timeout=10)
+
     def update_presence_settings(self, data):
         prev = self._load_presence_settings()
         sett = dict(prev)
@@ -2203,6 +2232,33 @@ HUB_HTML = r"""<!DOCTYPE html>
         <div id="presLanBox" style="display:none;" class="q-list"></div>
         <div id="secStatusLine" style="font-size:0.76rem;color:#94A3B8;margin-top:6px;"></div>
         <div id="presEvents" style="font-size:0.76rem;color:var(--muted);margin-top:4px;"></div>
+      </div>
+
+      <div class="card" id="secCamCard">
+        <div class="card-hdr">
+          <div class="card-title">&#128247; Security Cam Live Snap &amp; Event Timeline</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <span class="badge" id="secSnapBadge">No snap yet</span>
+            <button class="btn btn-cyan" id="btnTakeSnap" style="padding:6px 12px;font-size:0.78rem;" onclick="takeSecuritySnapshot()">&#128248; Take Snapshot</button>
+          </div>
+        </div>
+        <div id="secLiveWrap" style="display:none;background:#080D18;border:1px solid rgba(56,189,248,0.22);border-radius:12px;padding:8px;margin-bottom:10px;">
+          <img id="secLiveImg" alt="Latest security webcam snapshot" style="width:100%;max-height:320px;object-fit:contain;border-radius:8px;display:block;background:#020617;" />
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:6px;flex-wrap:wrap;">
+            <span id="secLiveCaption" style="font-size:0.76rem;color:#CBD5E1;"></span>
+            <button class="mini-btn" id="btnSecLatest" style="display:none;" onclick="resetSecSnapSelection()">Back to Latest</button>
+          </div>
+        </div>
+        <div id="secLiveEmpty" style="background:#080D18;border:1px dashed rgba(148,163,184,0.28);border-radius:12px;padding:18px 12px;text-align:center;color:var(--muted);font-size:0.8rem;margin-bottom:10px;">
+          Tap <b>&#128248; Take Snapshot</b> for an instant frame from your USB webcam, or wait for motion/person alerts.
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <span style="font-size:0.78rem;font-weight:700;color:#CBD5E1;">Recent Alert Timeline</span>
+          <span id="secEvCounts" style="font-size:0.72rem;color:var(--muted);">0 events</span>
+        </div>
+        <div id="secTimeline" style="display:flex;gap:8px;overflow-x:auto;padding-bottom:4px;">
+          <div style="font-size:0.76rem;color:var(--muted);">No motion or person alerts logged yet.</div>
+        </div>
       </div>
 
       <div class="card">
@@ -3247,12 +3303,119 @@ HUB_HTML = r"""<!DOCTYPE html>
       else if (sec.connected === false) secParts.push("USB security webcam disconnected");
       if (p.auto_security_note) secParts.push(p.auto_security_note);
       document.getElementById("secStatusLine").textContent = secParts.join(" • ");
+      renderSecurityCam(sec);
 
       const evs = p.events || [];
       document.getElementById("presEvents").innerHTML = evs.length
         ? ("Recent: " + evs.slice(0, 3).map(e => esc(e.name) + " " + esc(e.event) + " (" + esc(e.ts) + ")").join(" • "))
         : "Auto-checks every 45s and flashes 'Welcome Home!' on your wall display on arrival.";
     } catch (e) {}
+  }
+  let secSelectedSnap = null;
+  let secLastShownKey = "";
+  function renderSecurityCam(sec) {
+    const s = sec || {};
+    const latest = s.latest_snapshot || null;
+    const recent = Array.isArray(s.recent_events) ? s.recent_events : [];
+    const cntEl = document.getElementById("secEvCounts");
+    if (cntEl) {
+      cntEl.textContent = Number(s.total_events || 0) + " total (" + Number(s.person_events || 0) + " person, " + Number(s.motion_events || 0) + " motion)";
+    }
+    const active = secSelectedSnap || latest;
+    const wrap = document.getElementById("secLiveWrap");
+    const empty = document.getElementById("secLiveEmpty");
+    const img = document.getElementById("secLiveImg");
+    const cap = document.getElementById("secLiveCaption");
+    const badge = document.getElementById("secSnapBadge");
+    const backBtn = document.getElementById("btnSecLatest");
+    if (active && active.file) {
+      const key = active.file + "|" + (active.ts || "");
+      if (key !== secLastShownKey) {
+        secLastShownKey = key;
+        img.src = "/api/security/snap/" + encodeURIComponent(active.file) + "?v=" + encodeURIComponent(active.ts || String(Date.now()));
+      }
+      const srcLabel = active.source === "manual" ? "Manual Snapshot" : String(active.source || "Alert").toUpperCase();
+      cap.textContent = srcLabel + (active.ts ? (" • " + active.ts) : "");
+      if (badge) {
+        badge.textContent = secSelectedSnap ? "Viewing Alert" : (active.source === "manual" ? "Live Snap" : "Latest Alert");
+        badge.className = "badge ok";
+      }
+      if (backBtn) backBtn.style.display = secSelectedSnap ? "inline-flex" : "none";
+      if (wrap) wrap.style.display = "block";
+      if (empty) empty.style.display = "none";
+    } else {
+      secLastShownKey = "";
+      if (wrap) wrap.style.display = "none";
+      if (empty) empty.style.display = "block";
+      if (badge) {
+        badge.textContent = "No snap yet";
+        badge.className = "badge";
+      }
+      if (backBtn) backBtn.style.display = "none";
+    }
+    const tl = document.getElementById("secTimeline");
+    if (!tl) return;
+    if (!recent.length) {
+      tl.innerHTML = '<div style="font-size:0.76rem;color:var(--muted);">No motion or person alerts logged yet.</div>';
+      return;
+    }
+    tl.innerHTML = recent.map((ev, idx) => {
+      const isPerson = String(ev.type || "").toUpperCase() === "PERSON";
+      const hasSnap = Boolean(ev.snap_file);
+      const isSel = Boolean(secSelectedSnap && hasSnap && secSelectedSnap.file === ev.snap_file && secSelectedSnap.ts === ev.ts);
+      const borderCol = isSel ? "var(--cyan)" : "rgba(148,163,184,0.22)";
+      const thumbHtml = hasSnap
+        ? '<img src="/api/security/snap/' + encodeURIComponent(ev.snap_file) + '" alt="Alert thumbnail" style="width:100%;height:78px;object-fit:cover;border-radius:6px;display:block;margin-bottom:5px;background:#020617;" />'
+        : '<div style="width:100%;height:78px;border-radius:6px;background:#0F172A;display:flex;align-items:center;justify-content:center;font-size:0.7rem;color:var(--muted);margin-bottom:5px;">No thumbnail</div>';
+      return '<div onclick="' + (hasSnap ? ('selectSecTimelineSnap(' + idx + ')') : '') + '" style="min-width:138px;max-width:150px;flex:0 0 auto;background:#080D18;border:1px solid ' + borderCol + ';border-radius:10px;padding:6px;' + (hasSnap ? 'cursor:pointer;' : 'opacity:0.8;') + '">' +
+        thumbHtml +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px;margin-bottom:3px;">' +
+          '<span class="badge ' + (isPerson ? 'red' : 'amber') + '" style="font-size:0.64rem;padding:2px 6px;">' + esc(ev.type || "MOTION") + '</span>' +
+          '<span style="font-size:0.66rem;color:var(--muted);">' + esc((ev.ts || "").slice(11, 19) || ev.ts || "") + '</span>' +
+        '</div>' +
+        '<div title="' + esc(ev.detail || "") + '" style="font-size:0.68rem;color:#CBD5E1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(ev.detail || "") + '</div>' +
+      '</div>';
+    }).join("");
+  }
+  function selectSecTimelineSnap(idx) {
+    const recent = ((presenceCache.security || {}).recent_events) || [];
+    const ev = recent[idx];
+    if (!ev || !ev.snap_file) return;
+    secSelectedSnap = {
+      file: ev.snap_file,
+      ts: ev.ts || "",
+      source: String(ev.type || "alert").toLowerCase(),
+    };
+    renderSecurityCam(presenceCache.security || {});
+  }
+  function resetSecSnapSelection() {
+    secSelectedSnap = null;
+    renderSecurityCam(presenceCache.security || {});
+  }
+  async function takeSecuritySnapshot() {
+    const btn = document.getElementById("btnTakeSnap");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Capturing...";
+    }
+    try {
+      const res = await apiPost("/api/security/snapshot", {});
+      if (res.ok) {
+        secSelectedSnap = null;
+        secLastShownKey = "";
+        showToast("Snapshot captured" + (res.ts ? (" (" + res.ts.slice(11) + ")") : ""));
+        await loadPresence();
+      } else {
+        showToast(res.error || "Could not capture snapshot");
+      }
+    } catch (e) {
+      showToast("Snapshot capture failed");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.innerHTML = "&#128248; Take Snapshot";
+      }
+    }
   }
   async function cycleGraceDelay() {
     const cur = Number((presenceCache.settings || {}).away_grace_sec || 180);
@@ -3893,6 +4056,14 @@ def make_hub_handler(backend):
             if path == "/api/security/status":
                 self._send_json(backend.security_status())
                 return
+            if path.startswith("/api/security/snap/"):
+                fname = urllib.parse.unquote(path[len("/api/security/snap/"):])
+                raw, code, err = backend.security_snapshot_image(fname)
+                if raw is None:
+                    self._send_json({"ok": False, "error": err or "Snapshot not found"}, status=code or 404)
+                    return
+                self._send_bytes(raw, "image/jpeg", status=200, cache="no-store")
+                return
             if path == "/api/update/status":
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 do_fetch = (q.get("fetch") or ["0"])[0] in ("1", "true", "yes")
@@ -4001,6 +4172,10 @@ def make_hub_handler(backend):
             if path == "/api/security/disarm":
                 ok, msg, _ = backend.security_disarm(reason=str(data.get("reason") or "hub"), who=str(data.get("who") or ""))
                 self._send_json({"ok": ok, "armed": False, "status": msg}, status=200 if ok else 502)
+                return
+            if path == "/api/security/snapshot":
+                ok, payload, status = backend.security_snapshot_capture()
+                self._send_json(payload, status=status)
                 return
             if path == "/api/update/run":
                 ok, msg = backend.start_server_update()
