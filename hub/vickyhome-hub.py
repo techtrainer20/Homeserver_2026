@@ -19,6 +19,8 @@ import ipaddress
 import json
 import os
 import re
+import shlex
+import shutil
 import signal
 import socket
 import socketserver
@@ -50,8 +52,10 @@ EVENTS_PATH = "/home/vicky/dashboard_events.json"
 HEALER_CONF_PATH = "/etc/vickyhome-ai-healer.conf"
 TGBOT_CONF_PATH = "/etc/vickyhome-tgbot.conf"
 PRESENCE_PATH = "/etc/vickyhome-presence.json"
+PRESENCE_SETTINGS_PATH = "/etc/vickyhome-presence-settings.json"
 HEALER_BIN = "/usr/local/bin/vickyhome-ai-healer.py"
 HEALER_STATE = "/var/lib/vickyhome-ai-healer/state.json"
+UPDATE_LOG_PATH = "/var/log/vickyhome-update.log"
 
 ALLOWED_RESTART_SERVICES = (
     "AdGuardHome",
@@ -73,6 +77,7 @@ DEFAULT_CONF = {
     "DASH_URL": "http://127.0.0.1:8765",
     "CINEMA_URL": "http://127.0.0.1:8096",
     "ADGUARD_URL": "http://127.0.0.1:8081",
+    "SEC_API_URL": "http://127.0.0.1:8766",
     "LAN_ONLY": "1",
 }
 
@@ -195,27 +200,38 @@ class HubBackend:
         healer_bin=HEALER_BIN,
         healer_state=HEALER_STATE,
         presence_path=PRESENCE_PATH,
+        presence_settings_path=PRESENCE_SETTINGS_PATH,
         events_path=EVENTS_PATH,
         healer_conf_path=HEALER_CONF_PATH,
         tgbot_conf_path=TGBOT_CONF_PATH,
+        repo_dir=None,
+        update_log_path=UPDATE_LOG_PATH,
     ):
         self.cfg = dict(cfg)
         self.dash_conf_path = dash_conf_path
         self.healer_bin = healer_bin
         self.healer_state = healer_state
         self.presence_path = presence_path
+        self.presence_settings_path = presence_settings_path
         self.events_path = events_path
         self.healer_conf_path = healer_conf_path
         self.tgbot_conf_path = tgbot_conf_path
+        self.repo_dir_override = repo_dir
+        self.update_log_path = update_log_path
+        self._update_lock = threading.Lock()
         self.dash_url = self.cfg.get("DASH_URL", "http://127.0.0.1:8765").rstrip("/")
         self.cinema_url = self.cfg.get("CINEMA_URL", "http://127.0.0.1:8096").rstrip("/")
         self.adguard_url = self.cfg.get("ADGUARD_URL", "http://127.0.0.1:8081").rstrip("/")
+        self.sec_api_url = self.cfg.get("SEC_API_URL", "http://127.0.0.1:8766").rstrip("/")
         self._anchor_lock = threading.Lock()
         self._anchor_cache = None
         self._presence_lock = threading.Lock()
-        self._presence_runtime = {}  # id -> {home, last_seen, arrived_at, away_since}
+        self._presence_runtime = {}  # id -> {home, last_seen, arrived_at, away_since, confirmed_away, ip}
         self._presence_events = []
         self._presence_stop = threading.Event()
+        self._presence_all_away = None
+        self._pending_sec_action = None
+        self._sec_last_auto_msg = ""
 
     def _read_dash_conf(self):
         try:
@@ -554,6 +570,151 @@ class HubBackend:
             res, err = self.cinema_cmd("refresh_posters")
             return (res is not None), (res.get("status", "Posters refreshed") if res else f"Cinema error: {err}")
         return False, "Unknown maintenance task"
+
+    # ---------- Safe 1-Click Server Update (preserves /etc secrets & ~/dashboard_config.json) ----------
+    def find_repo_dir(self):
+        cands = []
+        for raw in (
+            self.repo_dir_override,
+            self.cfg.get("REPO_DIR"),
+            "/home/vicky/Homeserver_2026",
+            "/home/vicky/homeserver_2026",
+            "/home/vicky/vickyhome-cinema",
+            "/opt/Homeserver_2026",
+            "/opt/homeserver_2026",
+            "/root/Homeserver_2026",
+            "/root/homeserver_2026",
+        ):
+            p = str(raw or "").strip()
+            if p and p not in cands:
+                cands.append(p)
+        for p in cands:
+            if os.path.isdir(os.path.join(p, ".git")) and os.path.isfile(os.path.join(p, "scripts", "update.sh")):
+                return p
+        return ""
+
+    def _is_update_running(self):
+        rc, st, _ = run_cmd(["systemctl", "is-active", "vickyhome-web-update.service"], timeout=2)
+        if rc == 0 and st in ("active", "activating"):
+            return True
+        rc_p, out_p, _ = run_cmd(["pgrep", "-f", "scripts/update.sh"], timeout=2)
+        return (rc_p == 0 and bool(out_p))
+
+    def _read_update_log(self, max_lines=45):
+        try:
+            if self.update_log_path and os.path.isfile(self.update_log_path):
+                with open(self.update_log_path, "r", encoding="utf-8", errors="replace") as f:
+                    lines = f.read().splitlines()
+                return "\n".join(lines[-max_lines:])
+        except Exception:
+            pass
+        return ""
+
+    def get_update_status(self, fetch=False):
+        repo = self.find_repo_dir()
+        running = self._is_update_running()
+        log_tail = self._read_update_log()
+        if not repo:
+            return {
+                "ok": False,
+                "repo_found": False,
+                "running": running,
+                "update_available": False,
+                "behind": 0,
+                "log_tail": log_tail,
+                "error": "Cloned repo not found (expected ~/Homeserver_2026 or REPO_DIR in /etc/vickyhome-hub.conf)",
+            }
+
+        git_base = ["git", "-c", f"safe.directory={repo}", "-C", repo]
+        fetch_err = ""
+        if fetch:
+            rc_f, _, err_f = run_cmd(git_base + ["fetch", "origin", "--quiet"], timeout=18)
+            if rc_f != 0:
+                fetch_err = err_f or "git fetch failed"
+
+        _, branch, _ = run_cmd(git_base + ["rev-parse", "--abbrev-ref", "HEAD"], timeout=4)
+        branch = branch or "main"
+        _, local_sha, _ = run_cmd(git_base + ["rev-parse", "--short", "HEAD"], timeout=4)
+        _, local_msg, _ = run_cmd(git_base + ["log", "-1", "--format=%s"], timeout=4)
+
+        rc_u, upstream, _ = run_cmd(git_base + ["rev-parse", "--abbrev-ref", "@{u}"], timeout=4)
+        if rc_u != 0 or not upstream:
+            upstream = f"origin/{branch}"
+
+        behind = 0
+        rc_c, cnt_out, _ = run_cmd(git_base + ["rev-list", "--count", f"HEAD..{upstream}"], timeout=4)
+        if rc_c == 0 and cnt_out.isdigit():
+            behind = int(cnt_out)
+
+        _, remote_sha, _ = run_cmd(git_base + ["rev-parse", "--short", upstream], timeout=4)
+        _, remote_msg, _ = run_cmd(git_base + ["log", "-1", "--format=%s", upstream], timeout=4)
+
+        return {
+            "ok": not bool(fetch_err),
+            "repo_found": True,
+            "repo_dir": repo,
+            "branch": branch,
+            "local_sha": local_sha or "--",
+            "local_msg": local_msg or "",
+            "remote_sha": remote_sha or local_sha or "--",
+            "remote_msg": remote_msg or local_msg or "",
+            "behind": behind,
+            "update_available": behind > 0,
+            "running": running,
+            "fetch_error": fetch_err,
+            "log_tail": log_tail,
+        }
+
+    def start_server_update(self):
+        with self._update_lock:
+            repo = self.find_repo_dir()
+            if not repo:
+                return False, "Cloned repo not found (set REPO_DIR in /etc/vickyhome-hub.conf)"
+            if self._is_update_running():
+                return False, "Update already running in background"
+
+            upd_script = os.path.join(repo, "scripts", "update.sh")
+            rc_chk, _, err_chk = run_cmd(["bash", "-n", upd_script], timeout=5)
+            if rc_chk != 0:
+                return False, f"Update script syntax check failed: {err_chk}"
+
+            try:
+                log_dir = os.path.dirname(self.update_log_path)
+                if log_dir:
+                    os.makedirs(log_dir, exist_ok=True)
+                with open(self.update_log_path, "w", encoding="utf-8") as lf:
+                    lf.write(f"[{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] Starting safe update from {repo}...\n")
+            except Exception:
+                pass
+
+            shell_cmd = f"bash {shlex.quote(upd_script)} >> {shlex.quote(self.update_log_path)} 2>&1"
+            if shutil.which("systemd-run"):
+                rc, _, err = run_cmd(
+                    [
+                        "systemd-run",
+                        "--unit=vickyhome-web-update",
+                        "--collect",
+                        "--property=Type=oneshot",
+                        "/bin/bash",
+                        "-c",
+                        shell_cmd,
+                    ],
+                    timeout=8,
+                )
+                if rc == 0:
+                    return True, "Safe update started! Configs backed up, syntax checked & services restarting..."
+                return False, f"Failed to launch updater: {err}"
+
+            try:
+                subprocess.Popen(
+                    ["/bin/bash", "-c", shell_cmd],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return True, "Safe update started in background!"
+            except Exception as e:
+                return False, f"Failed to launch updater: {e}"
 
     # ---------- Wi-Fi Control (nmcli, never touches wired enp2s0) ----------
     def _find_wifi_dev(self):
@@ -998,7 +1159,7 @@ class HubBackend:
             self._anchor_cache = res
         return res
 
-    # ---------- "Who's Home" Smart Arrival Board (v5.0 - Passive ARP + Welcome Banner) ----------
+    # ---------- "Who's Home" Smart Arrival Board & Auto-Security (v5.0) ----------
     def _load_presence_roster(self):
         try:
             if os.path.isfile(self.presence_path):
@@ -1023,13 +1184,159 @@ class HubBackend:
         except Exception:
             return False
 
+    def _load_presence_settings(self):
+        sett = {
+            "auto_arm_away": True,
+            "auto_disarm_home": True,
+            "away_grace_sec": 180,
+        }
+        try:
+            if self.presence_settings_path and os.path.isfile(self.presence_settings_path):
+                with open(self.presence_settings_path, "r", encoding="utf-8") as sf:
+                    raw = json.load(sf)
+                if isinstance(raw, dict):
+                    if "auto_arm_away" in raw:
+                        sett["auto_arm_away"] = bool(raw["auto_arm_away"])
+                    if "auto_disarm_home" in raw:
+                        sett["auto_disarm_home"] = bool(raw["auto_disarm_home"])
+                    if "away_grace_sec" in raw:
+                        sett["away_grace_sec"] = max(30, min(1800, int(raw["away_grace_sec"] or 180)))
+        except Exception:
+            pass
+        return sett
+
+    def _save_presence_settings(self, sett):
+        try:
+            if not self.presence_settings_path:
+                return False
+            parent = os.path.dirname(self.presence_settings_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = self.presence_settings_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(sett, f, indent=2)
+            os.replace(tmp, self.presence_settings_path)
+            return True
+        except Exception:
+            return False
+
+    def _sec_api_token(self):
+        kv = parse_kv_file(self.tgbot_conf_path)
+        tok = (kv.get("SEC_API_TOKEN") or kv.get("DASH_TOKEN") or "").strip()
+        if tok:
+            return tok
+        return self._dash_token()
+
+    def _sec_api_call(self, method, path, payload=None, timeout=6):
+        url = f"{self.sec_api_url}{path}"
+        hdrs = {"Content-Type": "application/json", "Connection": "close"}
+        tok = self._sec_api_token()
+        if tok:
+            hdrs["X-Sec-Token"] = tok
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read().decode("utf-8", "replace").strip()
+                return (json.loads(raw) if raw else {"ok": True}), 200, None
+        except urllib.error.HTTPError as e:
+            raw = ""
+            try:
+                raw = e.read().decode("utf-8", "replace").strip()
+            except Exception:
+                pass
+            if raw:
+                try:
+                    data = json.loads(raw)
+                    return data, e.code, data.get("status") or data.get("error") or f"HTTP {e.code}"
+                except Exception:
+                    pass
+            return None, e.code, f"HTTP {e.code}"
+        except Exception as e:
+            return None, 0, str(e)[:120]
+
+    def security_status(self):
+        data, code, err = self._sec_api_call("GET", "/api/security/status", timeout=2)
+        if data is not None and code == 200:
+            data["reachable"] = True
+            return data
+        return {
+            "ok": False,
+            "armed": False,
+            "connected": False,
+            "reachable": False,
+            "error": err or "Telegram Security API offline",
+        }
+
+    def security_arm(self, reason="hub", who=""):
+        data, code, err = self._sec_api_call(
+            "POST", "/api/security/arm", payload={"reason": reason, "who": who}, timeout=10
+        )
+        if data is not None and data.get("ok"):
+            return True, data.get("status") or "Security Mode ENABLED", False
+        msg = (data or {}).get("status") or (data or {}).get("error") or err or "Could not arm security"
+        retryable = (code == 0 or code >= 500)
+        return False, msg, retryable
+
+    def security_disarm(self, reason="hub", who=""):
+        data, code, err = self._sec_api_call(
+            "POST", "/api/security/disarm", payload={"reason": reason, "who": who}, timeout=10
+        )
+        if data is not None and data.get("ok"):
+            return True, data.get("status") or "Security Mode DISABLED", False
+        msg = (data or {}).get("status") or (data or {}).get("error") or err or "Could not disarm security"
+        retryable = (code == 0 or code >= 500)
+        return False, msg, retryable
+
+    def update_presence_settings(self, data):
+        prev = self._load_presence_settings()
+        sett = dict(prev)
+        if isinstance(data, dict):
+            if "auto_arm_away" in data:
+                sett["auto_arm_away"] = bool(data["auto_arm_away"])
+            if "auto_disarm_home" in data:
+                sett["auto_disarm_home"] = bool(data["auto_disarm_home"])
+            if "away_grace_sec" in data:
+                try:
+                    sett["away_grace_sec"] = max(30, min(1800, int(data["away_grace_sec"])))
+                except Exception:
+                    pass
+        if not self._save_presence_settings(sett):
+            return False, "Could not save presence settings", prev
+
+        with self._presence_lock:
+            if sett["auto_arm_away"] and not prev["auto_arm_away"]:
+                # Allow immediate re-evaluation on next poll if everyone is already confirmed away
+                self._presence_all_away = None
+            elif not sett["auto_arm_away"]:
+                if self._pending_sec_action and self._pending_sec_action.get("action") == "arm":
+                    self._pending_sec_action = None
+            if not sett["auto_disarm_home"]:
+                if self._pending_sec_action and self._pending_sec_action.get("action") == "disarm":
+                    self._pending_sec_action = None
+        state_lbl = "ENABLED" if sett["auto_arm_away"] else "DISABLED"
+        return True, f"Auto-Security on Leave/Arrive {state_lbl}", sett
+
     def poll_presence_once(self, arp_path="/proc/net/arp", ping_members=True):
         roster = self._load_presence_roster()
-        if ping_members:
-            for m in roster:
-                ip = sanitize_ip(m.get("ip", ""))
-                if ip:
-                    run_cmd(["ping", "-c", "1", "-W", "1", ip], timeout=2)
+        sett = self._load_presence_settings()
+        grace_sec = max(30, min(1800, int(sett.get("away_grace_sec", 180) or 180)))
+
+        ping_ok_ips = set()
+        if ping_members and roster:
+            ping_ips = []
+            with self._presence_lock:
+                for m in roster:
+                    mid = str(m.get("id") or m.get("mac") or m.get("ip"))
+                    rt_ip = sanitize_ip((self._presence_runtime.get(mid) or {}).get("ip", ""))
+                    cfg_ip = sanitize_ip(m.get("ip", ""))
+                    for cand_ip in (rt_ip, cfg_ip):
+                        if cand_ip and cand_ip not in ping_ips:
+                            ping_ips.append(cand_ip)
+            for ip in ping_ips:
+                rc, _, _ = run_cmd(["ping", "-c", "1", "-W", "1", ip], timeout=2)
+                if rc == 0:
+                    ping_ok_ips.add(ip)
 
         arp = read_arp_table(arp_path)
         by_mac = {d["mac"]: d for d in arp}
@@ -1037,17 +1344,26 @@ class HubBackend:
         now_ts = time.time()
         now_str = datetime.datetime.now().strftime("%I:%M %p")
         arrivals = []
+        departures = []
+        sec_trigger = None
 
         with self._presence_lock:
             for m in roster:
                 mid = str(m.get("id") or m.get("mac") or m.get("ip"))
                 mac = sanitize_mac(m.get("mac", ""))
                 ip = sanitize_ip(m.get("ip", ""))
+                rt_prev_ip = sanitize_ip((self._presence_runtime.get(mid) or {}).get("ip", ""))
                 hit = None
                 if mac and mac in by_mac and by_mac[mac]["reachable"]:
                     hit = by_mac[mac]
                 elif ip and ip in by_ip and by_ip[ip]["reachable"]:
                     hit = by_ip[ip]
+                elif rt_prev_ip and rt_prev_ip in by_ip and by_ip[rt_prev_ip]["reachable"]:
+                    hit = by_ip[rt_prev_ip]
+                elif ip and ip in ping_ok_ips:
+                    hit = {"ip": ip, "mac": mac, "reachable": True}
+                elif rt_prev_ip and rt_prev_ip in ping_ok_ips:
+                    hit = {"ip": rt_prev_ip, "mac": mac, "reachable": True}
 
                 rt = self._presence_runtime.get(mid)
                 if rt is None:
@@ -1057,15 +1373,17 @@ class HubBackend:
                         "last_seen": now_ts if hit else 0.0,
                         "arrived_at": now_str if hit else "",
                         "away_since": 0.0 if hit else now_ts,
+                        "confirmed_away": False,
                         "ip": hit["ip"] if hit else ip,
                     }
                     self._presence_runtime[mid] = rt
                     continue
 
                 if hit:
-                    was_away_long = (not rt["home"]) and rt.get("away_since", 0) > 0 and ((now_ts - rt["away_since"]) >= 180)
+                    was_away_long = (not rt["home"]) and rt.get("away_since", 0) > 0 and ((now_ts - rt["away_since"]) >= grace_sec)
                     rt["last_seen"] = now_ts
                     rt["ip"] = hit["ip"]
+                    rt["confirmed_away"] = False
                     if not rt["home"]:
                         rt["home"] = True
                         rt["arrived_at"] = now_str
@@ -1079,16 +1397,55 @@ class HubBackend:
                             })
                             self._presence_events = self._presence_events[-12:]
                 else:
-                    # 3-minute grace window prevents false Away while phone sleeps Wi-Fi
-                    if rt["home"] and (now_ts - rt.get("last_seen", 0)) >= 180:
+                    # Grace window prevents false Away while phone sleeps Wi-Fi
+                    if rt["home"] and (now_ts - rt.get("last_seen", 0)) >= grace_sec:
                         rt["home"] = False
                         rt["away_since"] = now_ts
+                        rt["confirmed_away"] = True
+                        departures.append(m)
                         self._presence_events.append({
                             "ts": now_str,
                             "name": m.get("name", "Member"),
                             "event": "Left Home",
                         })
                         self._presence_events = self._presence_events[-12:]
+                    elif (not rt["home"]) and (not rt.get("confirmed_away", False)):
+                        if rt.get("away_since", 0) > 0 and (now_ts - rt["away_since"]) >= grace_sec:
+                            rt["confirmed_away"] = True
+
+            if not roster:
+                self._presence_all_away = None
+                self._pending_sec_action = None
+            else:
+                home_count = 0
+                all_confirmed_away = True
+                for m in roster:
+                    mid = str(m.get("id") or m.get("mac") or m.get("ip"))
+                    rt = self._presence_runtime.get(mid) or {}
+                    if rt.get("home"):
+                        home_count += 1
+                        all_confirmed_away = False
+                    elif not rt.get("confirmed_away", False):
+                        all_confirmed_away = False
+
+                if all_confirmed_away and self._presence_all_away is not True:
+                    self._presence_all_away = True
+                    if sett.get("auto_arm_away", True):
+                        who = ", ".join(m.get("name", "Member") for m in (departures or roster))
+                        sec_trigger = {"action": "arm", "reason": "auto_away", "who": who, "ts": now_ts}
+                        self._pending_sec_action = sec_trigger
+                elif home_count > 0:
+                    if self._presence_all_away is True and sett.get("auto_disarm_home", True):
+                        who = ", ".join(m.get("name", "Member") for m in arrivals) or "Family member"
+                        sec_trigger = {"action": "disarm", "reason": "auto_home", "who": who, "ts": now_ts}
+                        self._pending_sec_action = sec_trigger
+                    self._presence_all_away = False
+
+                if sec_trigger is None and self._pending_sec_action:
+                    if (now_ts - float(self._pending_sec_action.get("ts", 0))) <= 600:
+                        sec_trigger = dict(self._pending_sec_action)
+                    else:
+                        self._pending_sec_action = None
 
         for m in arrivals:
             if m.get("welcome_banner", True):
@@ -1097,6 +1454,33 @@ class HubBackend:
                     "duration": 120,
                     "priority": "info",
                 })
+
+        if sec_trigger:
+            act = sec_trigger.get("action")
+            reason = sec_trigger.get("reason", "hub")
+            who = sec_trigger.get("who", "")
+            if act == "arm":
+                ok, msg, retryable = self.security_arm(reason=reason, who=who)
+                ev_label = "Security Auto-Armed"
+            else:
+                ok, msg, retryable = self.security_disarm(reason=reason, who=who)
+                ev_label = "Security Auto-Disarmed"
+
+            with self._presence_lock:
+                if ok:
+                    self._pending_sec_action = None
+                    self._sec_last_auto_msg = f"{ev_label} at {now_str}"
+                    self._presence_events.append({
+                        "ts": now_str,
+                        "name": who or "System",
+                        "event": ev_label,
+                    })
+                    self._presence_events = self._presence_events[-12:]
+                else:
+                    self._sec_last_auto_msg = f"{ev_label} failed: {msg}"
+                    if not retryable:
+                        self._pending_sec_action = None
+
         return arrivals
 
     def start_presence_monitor(self):
@@ -1112,6 +1496,7 @@ class HubBackend:
 
     def get_presence_status(self, client_ip="", arp_path="/proc/net/arp"):
         roster = self._load_presence_roster()
+        sett = self._load_presence_settings()
         arp = read_arp_table(arp_path)
         clean_cip = sanitize_ip(client_ip.replace("::ffff:", "") if client_ip else "")
         client_mac = ""
@@ -1142,6 +1527,7 @@ class HubBackend:
                     "welcome_banner": bool(m.get("welcome_banner", True)),
                 })
             events = list(self._presence_events)[::-1]
+            auto_note = self._sec_last_auto_msg
 
         return {
             "members": members_out,
@@ -1150,6 +1536,9 @@ class HubBackend:
             "client_mac": client_mac,
             "lan_devices": [d for d in arp if d["reachable"]][:20],
             "events": events,
+            "settings": sett,
+            "security": self.security_status(),
+            "auto_security_note": auto_note,
         }
 
     def add_presence_member(self, name, mac="", ip="", welcome_banner=True):
@@ -1185,6 +1574,9 @@ class HubBackend:
         self._save_presence_roster(new_r)
         with self._presence_lock:
             self._presence_runtime.pop(target, None)
+            if not new_r:
+                self._presence_all_away = None
+                self._pending_sec_action = None
         return True, "Removed from Who's Home board"
 
     def trigger_welcome_test(self, name="Vicky"):
@@ -1536,13 +1928,21 @@ HUB_HTML = r"""<!DOCTYPE html>
       <div class="card">
         <div class="card-hdr">
           <div class="card-title">&#127968; Who's Home Arrival Board</div>
-          <span class="badge ok" id="presBadge">0 home</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <span class="badge" id="secStateBadge">Sec: --</span>
+            <span class="badge ok" id="presBadge">0 home</span>
+          </div>
         </div>
         <div id="presMembers" class="btn-row" style="margin-bottom:10px;"><span style="font-size:0.82rem;color:var(--muted);">No family phones added yet — tap "+ Add This Phone" below!</span></div>
         <div class="btn-grid-3" style="margin-bottom:8px;">
           <button class="btn btn-cyan" onclick="openAddMyPhone()">+ Add This Phone</button>
           <button class="btn" onclick="toggleLanPick()">Scan LAN Phones</button>
           <button class="btn btn-amber" onclick="testWelcomeWall()">Test Welcome</button>
+        </div>
+        <div class="btn-grid-3" style="margin-bottom:8px;">
+          <button class="btn btn-green" id="btnAutoSec" onclick="toggleAutoSecurity()">Auto-Arm: ON</button>
+          <button class="btn btn-red" onclick="manualSecuritySet(true)">Arm Security</button>
+          <button class="btn" onclick="manualSecuritySet(false)">Disarm Security</button>
         </div>
         <div id="presAddBox" style="display:none;background:#080D18;border:1px solid var(--cyan);border-radius:12px;padding:10px;margin-bottom:8px;">
           <div class="in-row">
@@ -1554,7 +1954,8 @@ HUB_HTML = r"""<!DOCTYPE html>
           </div>
         </div>
         <div id="presLanBox" style="display:none;" class="q-list"></div>
-        <div id="presEvents" style="font-size:0.76rem;color:var(--muted);margin-top:6px;"></div>
+        <div id="secStatusLine" style="font-size:0.76rem;color:#94A3B8;margin-top:6px;"></div>
+        <div id="presEvents" style="font-size:0.76rem;color:var(--muted);margin-top:4px;"></div>
       </div>
 
       <div class="card">
@@ -1818,6 +2219,21 @@ HUB_HTML = r"""<!DOCTYPE html>
     <!-- ==================== 6. TOOLS TAB ==================== -->
     <section id="tab-tools" class="tab-pane">
       <div class="card">
+        <div class="card-hdr">
+          <div class="card-title">&#128260; Server Software Update</div>
+          <span class="badge" id="updBadge">Not checked</span>
+        </div>
+        <div id="updInfo" style="font-size:0.82rem;color:#CBD5E1;line-height:1.5;margin-bottom:10px;">
+          Checks GitHub safely. Never touches your <code>/etc/</code> secrets, presence roster, or <code>dashboard_config.json</code>.
+        </div>
+        <div class="btn-grid-2" style="margin-bottom:10px;">
+          <button class="btn btn-cyan" onclick="loadUpdateStatus(true)">Check Updates</button>
+          <button class="btn btn-green" id="btnRunUpd" onclick="runServerUpdate()">Update Server Now</button>
+        </div>
+        <pre class="ai-box" id="updLog" style="display:none;max-height:200px;"></pre>
+      </div>
+
+      <div class="card">
         <div class="card-hdr"><div class="card-title">Safe 1-Tap Maintenance</div></div>
         <div class="btn-grid-3">
           <button class="btn btn-cyan" onclick="runMaint('clear_caches')">Clear RAM Caches</button>
@@ -1888,6 +2304,7 @@ HUB_HTML = r"""<!DOCTYPE html>
     if (pane) pane.classList.add("active");
     if (name === "cinema" && !allMovies.length) loadMovies();
     if (name === "connect") { loadWifiStatus(); loadBtStatus(); }
+    if (name === "tools") { loadUpdateStatus(false); }
   }
 
   // ---------- Wi-Fi & Bluetooth UI Helpers ----------
@@ -2155,6 +2572,99 @@ HUB_HTML = r"""<!DOCTYPE html>
     } catch (e) { showToast("Maintenance failed"); }
   }
 
+  let updPollT = null;
+  async function loadUpdateStatus(doFetch) {
+    const bdg = document.getElementById("updBadge");
+    const info = document.getElementById("updInfo");
+    const logEl = document.getElementById("updLog");
+    if (doFetch) bdg.textContent = "Checking...";
+    try {
+      const r = await fetch("/api/update/status" + (doFetch ? "?fetch=1" : ""));
+      const u = await r.json();
+      if (!u.repo_found) {
+        bdg.textContent = "No Repo";
+        bdg.className = "badge amber";
+        info.textContent = u.error || "Repo folder not found.";
+        return;
+      }
+      if (u.running) {
+        bdg.textContent = "Updating...";
+        bdg.className = "badge amber";
+      } else if (u.update_available) {
+        bdg.textContent = u.behind + " update" + (u.behind > 1 ? "s" : "") + " ready";
+        bdg.className = "badge amber";
+      } else {
+        bdg.textContent = "Up to date";
+        bdg.className = "badge ok";
+      }
+      let msg = "Branch: " + u.branch + " (" + u.local_sha + ") • " + (u.local_msg || "");
+      if (u.update_available) {
+        msg += "\nLatest on GitHub: " + u.remote_sha + " — " + (u.remote_msg || "");
+      }
+      if (u.fetch_error) msg += "\nFetch note: " + u.fetch_error;
+      info.innerHTML = esc(msg).replace(/\n/g, "<br>");
+      if (u.log_tail) {
+        logEl.style.display = "block";
+        logEl.textContent = u.log_tail;
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+      if (u.running && !updPollT) {
+        updPollT = setTimeout(() => { updPollT = null; loadUpdateStatus(false); }, 2500);
+      }
+    } catch (e) {
+      if (updPollT) return;
+      bdg.textContent = "Reconnecting...";
+      bdg.className = "badge amber";
+    }
+  }
+
+  async function runServerUpdate() {
+    if (!confirm("Update server now?\n\nThis backs up your configs & binaries first, checks syntax, pulls latest code, and restarts services safely.")) return;
+    const btn = document.getElementById("btnRunUpd");
+    const logEl = document.getElementById("updLog");
+    btn.disabled = true;
+    btn.textContent = "Updating...";
+    logEl.style.display = "block";
+    logEl.textContent = "Starting safe server update...";
+    try {
+      const res = await apiPost("/api/update/run", {});
+      showToast(res.status || res.error || "Update started");
+      if (res.ok) {
+        let tries = 0;
+        const poll = async () => {
+          tries += 1;
+          try {
+            const r = await fetch("/api/update/status");
+            const u = await r.json();
+            if (u.log_tail) {
+              logEl.textContent = u.log_tail;
+              logEl.scrollTop = logEl.scrollHeight;
+            }
+            if (!u.running && tries > 2) {
+              btn.disabled = false;
+              btn.textContent = "Update Server Now";
+              loadUpdateStatus(false);
+              showToast("Server updated!");
+              return;
+            }
+          } catch (e) {
+            logEl.textContent += "\nRestarting VickyHome Hub service...";
+          }
+          if (tries < 30) setTimeout(poll, 2000);
+          else { btn.disabled = false; btn.textContent = "Update Server Now"; }
+        };
+        setTimeout(poll, 1500);
+      } else {
+        btn.disabled = false;
+        btn.textContent = "Update Server Now";
+      }
+    } catch (e) {
+      btn.disabled = false;
+      btn.textContent = "Update Server Now";
+      showToast("Update request failed");
+    }
+  }
+
   function renderOverview(d) {
     latestOverview = d;
     const sys = d.system || {}, mem = sys.mem || {}, disk = sys.disk || {};
@@ -2318,11 +2828,50 @@ HUB_HTML = r"""<!DOCTYPE html>
         '<button class="mini-btn" onclick="pickLanDeviceIdx(' + i + ')">Add</button></div>'
       ).join("") || '<div style="font-size:0.8rem;color:var(--muted);">No active LAN devices in ARP yet.</div>';
 
+      const sec = p.security || {};
+      const sett = p.settings || {};
+      const secBadge = document.getElementById("secStateBadge");
+      if (sec.reachable === false) {
+        secBadge.textContent = "Sec: Bot Offline";
+        secBadge.className = "badge amber";
+      } else if (sec.armed) {
+        secBadge.textContent = "Sec: ARMED";
+        secBadge.className = "badge red";
+      } else {
+        secBadge.textContent = "Sec: Standby";
+        secBadge.className = "badge ok";
+      }
+
+      const autoOn = (sett.auto_arm_away !== false);
+      const btnAuto = document.getElementById("btnAutoSec");
+      btnAuto.textContent = "Auto-Arm: " + (autoOn ? "ON" : "OFF");
+      btnAuto.className = "btn " + (autoOn ? "btn-green" : "");
+
+      const secParts = [];
+      secParts.push(autoOn ? "Auto-arms when everyone leaves home & disarms on arrival" : "Auto-arm on leave is DISABLED");
+      if (sec.reachable === false) secParts.push("Security API offline (check vickyhome-telegram-bot)");
+      else if (sec.connected === false) secParts.push("USB security webcam disconnected");
+      if (p.auto_security_note) secParts.push(p.auto_security_note);
+      document.getElementById("secStatusLine").textContent = secParts.join(" • ");
+
       const evs = p.events || [];
       document.getElementById("presEvents").innerHTML = evs.length
         ? ("Recent: " + evs.slice(0, 3).map(e => esc(e.name) + " " + esc(e.event) + " (" + esc(e.ts) + ")").join(" • "))
         : "Auto-checks every 45s and flashes 'Welcome Home!' on your wall display on arrival.";
     } catch (e) {}
+  }
+  async function toggleAutoSecurity() {
+    const cur = ((presenceCache.settings || {}).auto_arm_away !== false);
+    const next = !cur;
+    const res = await apiPost("/api/presence/settings", { auto_arm_away: next, auto_disarm_home: next });
+    showToast(res.status || res.error || (next ? "Auto-Arm ENABLED" : "Auto-Arm DISABLED"));
+    loadPresence();
+  }
+  async function manualSecuritySet(enable) {
+    const ep = enable ? "/api/security/arm" : "/api/security/disarm";
+    const res = await apiPost(ep, { reason: "hub" });
+    showToast(res.status || res.error || (enable ? "Security ARMED" : "Security DISARMED"));
+    loadPresence();
   }
   function openAddMyPhone() {
     document.getElementById("prNameIn").value = "";
@@ -2939,6 +3488,14 @@ def make_hub_handler(backend):
                 cip = self.client_address[0] if self.client_address else ""
                 self._send_json(backend.get_presence_status(client_ip=cip))
                 return
+            if path == "/api/security/status":
+                self._send_json(backend.security_status())
+                return
+            if path == "/api/update/status":
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                do_fetch = (q.get("fetch") or ["0"])[0] in ("1", "true", "yes")
+                self._send_json(backend.get_update_status(fetch=do_fetch))
+                return
             self._send_json({"error": "Not found"}, status=404)
 
         def do_POST(self):
@@ -3030,6 +3587,22 @@ def make_hub_handler(backend):
             if path == "/api/presence/test_welcome":
                 ok, msg = backend.trigger_welcome_test(data.get("name", "Vicky"))
                 self._send_json({"ok": ok, "status": msg}, status=200 if ok else 502)
+                return
+            if path == "/api/presence/settings":
+                ok, msg, sett = backend.update_presence_settings(data)
+                self._send_json({"ok": ok, "status": msg, "settings": sett}, status=200 if ok else 400)
+                return
+            if path == "/api/security/arm":
+                ok, msg, _ = backend.security_arm(reason=str(data.get("reason") or "hub"), who=str(data.get("who") or ""))
+                self._send_json({"ok": ok, "armed": ok, "status": msg}, status=200 if ok else 409)
+                return
+            if path == "/api/security/disarm":
+                ok, msg, _ = backend.security_disarm(reason=str(data.get("reason") or "hub"), who=str(data.get("who") or ""))
+                self._send_json({"ok": ok, "armed": False, "status": msg}, status=200 if ok else 502)
+                return
+            if path == "/api/update/run":
+                ok, msg = backend.start_server_update()
+                self._send_json({"ok": ok, "status": msg}, status=200 if ok else 409)
                 return
             self._send_json({"error": "Not found"}, status=404)
 

@@ -79,6 +79,7 @@ class TestSyntaxAndBMP(unittest.TestCase):
         targets = [
             REPO_ROOT / "dashboard" / "newdash25.py",
             REPO_ROOT / "cinema" / "vickyhome-cinema.py",
+            REPO_ROOT / "hub" / "vickyhome-hub.py",
             REPO_ROOT / "telegram-bot" / "vickyhome-telegram-bot.py",
             REPO_ROOT / "telegram-bot" / "vickyhome-auth-alert.py",
         ]
@@ -647,6 +648,7 @@ class TestFullStackV19(unittest.TestCase):
             },
             dash_conf_path=str(dash_cfg_f),
             presence_path=str(td / "presence.json"),
+            presence_settings_path=str(td / "presence_settings.json"),
             events_path=str(td / "events.json"),
             healer_conf_path=str(td / "no_healer.conf"),
             tgbot_conf_path=str(td / "no_tgbot.conf"),
@@ -661,7 +663,7 @@ class TestFullStackV19(unittest.TestCase):
             c_h, _, b_h = self._req("/", base=hub_url, token=None)
             self.assertEqual(c_h, 200)
             txt = b_h.decode("utf-8")
-            for marker in ("VickyHome Hub", "2027 Fireworks", "4K Clarity", "Free AI Audit", "Block Forever", "Wi-Fi Manager", "Bluetooth Manager", "AI Morning Anchor", "Who's Home Arrival Board", "4K Projector Ambient Lounge"):
+            for marker in ("VickyHome Hub", "2027 Fireworks", "4K Clarity", "Free AI Audit", "Block Forever", "Wi-Fi Manager", "Bluetooth Manager", "AI Morning Anchor", "Who's Home Arrival Board", "4K Projector Ambient Lounge", "Auto-Arm:", "Arm Security", "Disarm Security", "Server Software Update", "Check Updates", "Update Server Now"):
                 self.assertIn(marker, txt)
 
             # 4K Projector Ambient Lounge page (/ambient)
@@ -756,6 +758,200 @@ class TestFullStackV19(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_presence_auto_security_arm_disarm_and_toggle(self):
+        hub = _load_module("hub_sec_test", REPO_ROOT / "hub" / "vickyhome-hub.py")
+        td = Path(tempfile.mkdtemp(prefix="hub_sec_"))
+
+        class _FakeMonitor:
+            def __init__(self):
+                self.armed = False
+                self.arm_calls = 0
+                self.disarm_calls = 0
+
+            def is_armed(self):
+                return self.armed
+
+            def arm(self, _cfg, _tok, _cid):
+                self.arm_calls += 1
+                self.armed = True
+                return True, "Security Mode ENABLED (test)"
+
+            def disarm(self):
+                self.disarm_calls += 1
+                was = self.armed
+                self.armed = False
+                return "Security Mode DISABLED (test)" if was else "Already OFF"
+
+            def get_status_dict(self, _cfg):
+                return {
+                    "ok": True,
+                    "armed": self.armed,
+                    "connected": True,
+                    "device": "/dev/video0",
+                    "session_events": 0,
+                    "total_events": 0,
+                    "person_events": 0,
+                    "motion_events": 0,
+                    "last_event": None,
+                }
+
+        fake_mon = _FakeMonitor()
+        sec_cfg = {"SEC_API_TOKEN": "SEC_TEST_TOK"}
+        sec_srv = self.bot._ThreadingSecServer(
+            ("127.0.0.1", 0),
+            self.bot.make_security_api_handler(sec_cfg, "", "", monitor=fake_mon),
+        )
+        sec_port = sec_srv.server_address[1]
+        threading.Thread(target=sec_srv.serve_forever, daemon=True).start()
+
+        tg_conf_f = td / "tgbot.conf"
+        tg_conf_f.write_text("SEC_API_TOKEN=SEC_TEST_TOK\n", encoding="utf-8")
+        dash_cfg_f = td / "dash.json"
+        dash_cfg_f.write_text(json.dumps({"phone_control": {"token": "TEST_SECRET_TOKEN_19"}}), encoding="utf-8")
+
+        backend = hub.HubBackend(
+            {
+                "HOST": "127.0.0.1",
+                "PORT": "0",
+                "DASH_URL": self.base_url,
+                "CINEMA_URL": self.cin_url,
+                "ADGUARD_URL": "http://127.0.0.1:9",
+                "SEC_API_URL": f"http://127.0.0.1:{sec_port}",
+                "LAN_ONLY": "1",
+            },
+            dash_conf_path=str(dash_cfg_f),
+            presence_path=str(td / "presence.json"),
+            presence_settings_path=str(td / "presence_settings.json"),
+            events_path=str(td / "events.json"),
+            healer_conf_path=str(td / "no_healer.conf"),
+            tgbot_conf_path=str(tg_conf_f),
+        )
+        hub_srv = hub._ThreadingHubServer(("127.0.0.1", 0), hub.make_hub_handler(backend))
+        hub_port = hub_srv.server_address[1]
+        threading.Thread(target=hub_srv.serve_forever, daemon=True).start()
+        hub_url = f"http://127.0.0.1:{hub_port}"
+
+        try:
+            # 1. Token guard rejects unauthorized access on Bot security API
+            with self.assertRaises(urllib.error.HTTPError) as ctx_unauth:
+                self._req("/api/security/status", base=f"http://127.0.0.1:{sec_port}", token="WRONG")
+            self.assertEqual(ctx_unauth.exception.code, 403)
+            ctx_unauth.exception.close()
+
+            # 2. Register member currently at home
+            arp_f = td / "arp"
+            arp_home = "IP address       HW type     Flags       HW address            Mask     Device\n192.168.1.55     0x1         0x2         11:22:33:44:55:66     *        enp2s0\n"
+            arp_empty = "IP address       HW type     Flags       HW address            Mask     Device\n"
+            arp_f.write_text(arp_home, encoding="utf-8")
+
+            backend._save_presence_roster([{"id": "11:22:33:44:55:66", "name": "Vicky", "mac": "11:22:33:44:55:66", "ip": "192.168.1.55", "avatar": "V", "welcome_banner": True}])
+            backend.poll_presence_once(arp_path=str(arp_f), ping_members=False)
+            self.assertFalse(fake_mon.armed)
+
+            # 3. User leaves home (>180s without ARP) -> automatically arms security!
+            arp_f.write_text(arp_empty, encoding="utf-8")
+            backend._presence_runtime["11:22:33:44:55:66"]["last_seen"] = time.time() - 250
+            backend.poll_presence_once(arp_path=str(arp_f), ping_members=False)
+            self.assertTrue(fake_mon.armed)
+            self.assertEqual(fake_mon.arm_calls, 1)
+
+            # 4. Manual disarm while away -> subsequent poll does NOT fight manual disarm
+            c_dis, _, b_dis = self._req("/api/security/disarm", method="POST", body={"reason": "hub"}, base=hub_url, token=None)
+            self.assertEqual(c_dis, 200)
+            self.assertFalse(fake_mon.armed)
+            backend.poll_presence_once(arp_path=str(arp_f), ping_members=False)
+            self.assertFalse(fake_mon.armed)
+
+            # 5. Re-arm manually, then user arrives home -> automatically disarms!
+            c_arm, _, b_arm = self._req("/api/security/arm", method="POST", body={"reason": "hub"}, base=hub_url, token=None)
+            self.assertEqual(c_arm, 200)
+            self.assertTrue(fake_mon.armed)
+
+            arp_f.write_text(arp_home, encoding="utf-8")
+            backend._presence_runtime["11:22:33:44:55:66"]["away_since"] = time.time() - 300
+            arrivals = backend.poll_presence_once(arp_path=str(arp_f), ping_members=False)
+            self.assertEqual(len(arrivals), 1)
+            self.assertFalse(fake_mon.armed)
+
+            # 6. Disable Auto-Arm via Telegram Bot /security_auto off -> leaving home does NOT arm
+            bot_cfg = {"HUB_URL": hub_url}
+            off_reply = self.bot.cmd_security_auto(bot_cfg, "off")
+            self.assertIn("DISABLED", off_reply)
+
+            arp_f.write_text(arp_empty, encoding="utf-8")
+            backend._presence_runtime["11:22:33:44:55:66"]["last_seen"] = time.time() - 250
+            backend.poll_presence_once(arp_path=str(arp_f), ping_members=False)
+            self.assertFalse(fake_mon.armed)
+
+            # 7. Re-enable Auto-Arm via /security_auto on while already away -> arms on next poll!
+            on_reply = self.bot.cmd_security_auto(bot_cfg, "on")
+            self.assertIn("ENABLED", on_reply)
+            backend.poll_presence_once(arp_path=str(arp_f), ping_members=False)
+            self.assertTrue(fake_mon.armed)
+        finally:
+            hub_srv.shutdown()
+            hub_srv.server_close()
+            sec_srv.shutdown()
+            sec_srv.server_close()
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_hub_one_click_server_updater(self):
+        import subprocess
+        hub = _load_module("hub_upd_test", REPO_ROOT / "hub" / "vickyhome-hub.py")
+        td = Path(tempfile.mkdtemp(prefix="hub_upd_"))
+        bare_repo = td / "origin.git"
+        work_repo = td / "work"
+        local_repo = td / "server_repo"
+        try:
+            subprocess.run(["git", "init", "--bare", str(bare_repo)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "clone", str(bare_repo), str(work_repo)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "-C", str(work_repo), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(work_repo), "config", "user.email", "test@example.com"], check=True)
+            (work_repo / "scripts").mkdir()
+            (work_repo / "scripts" / "update.sh").write_text("#!/bin/bash\necho OK\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work_repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(work_repo), "commit", "-m", "Initial commit"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "-C", str(work_repo), "push", "origin", "HEAD:main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "-C", str(bare_repo), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
+
+            # Server clones repo at commit 1
+            subprocess.run(["git", "clone", str(bare_repo), str(local_repo)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            # Push commit 2 to origin so server is 1 commit behind
+            (work_repo / "scripts" / "update.sh").write_text("#!/bin/bash\necho UPDATED\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work_repo), "commit", "-am", "Auto security update"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["git", "-C", str(work_repo), "push", "origin", "HEAD:main"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            backend = hub.HubBackend(
+                {"HOST": "127.0.0.1", "PORT": "0", "LAN_ONLY": "1"},
+                repo_dir=str(local_repo),
+                update_log_path=str(td / "upd.log"),
+            )
+            srv = hub._ThreadingHubServer(("127.0.0.1", 0), hub.make_hub_handler(backend))
+            hub_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                c_st, _, b_st = self._req("/api/update/status?fetch=1", base=hub_url, token=None)
+                self.assertEqual(c_st, 200)
+                st = json.loads(b_st.decode("utf-8"))
+                self.assertTrue(st["repo_found"])
+                self.assertTrue(st["update_available"])
+                self.assertEqual(st["behind"], 1)
+                self.assertIn("Auto security update", st["remote_msg"])
+
+                # Missing repo returns clean 409 error on update run
+                backend.repo_dir_override = str(td / "missing_repo")
+                backend.find_repo_dir = lambda: ""
+                with self.assertRaises(urllib.error.HTTPError) as ctx_miss:
+                    self._req("/api/update/run", method="POST", body={}, base=hub_url, token=None)
+                self.assertEqual(ctx_miss.exception.code, 409)
+                ctx_miss.exception.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
             shutil.rmtree(td, ignore_errors=True)
 
 
