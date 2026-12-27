@@ -120,7 +120,7 @@ DEFAULT_CONFIG = {
     "longitude": 80.2707,
     "time_format_24h": False,
     "temperature_unit": "C",
-    "theme": "auto",
+    "theme": "ironman",
     "weather_accent": True,
     "pages_enabled": ["main", "weather", "system", "money", "sky", "flight", "photos"],
     "page_cycle_seconds": 180,
@@ -290,7 +290,7 @@ def apply_config_patch(patch):
                 changed.append("temperature_unit")
         if "theme" in patch:
             th = str(patch["theme"]).strip().lower()
-            if th in ("auto", "day", "evening", "night", "oled"):
+            if th in ("ironman", "auto", "day", "evening", "night", "oled"):
                 CONFIG["theme"] = th
                 changed.append("theme")
         if "page_cycle_seconds" in patch:
@@ -445,6 +445,16 @@ ICON_URLS = {
 
 # ================= THEMES =================
 THEMES = {
+    "ironman": {
+        "bg": "#0A0406",
+        "card_bg": "#15090D",
+        "card_border": "#D97706",
+        "fg": "#FEFCE8",
+        "fg_sub": "#FCD34D",
+        "accent": "#38BDF8",
+        "news_bg": "#120609",
+        "alert_bg": "#B91C1C"
+    },
     "day": {
         "bg": "#0B1120",
         "card_bg": "#151F32",
@@ -3052,7 +3062,7 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<meta name="theme-color" content="#0B1120">
+<meta name="theme-color" content="#080406">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="icon" type="image/svg+xml" href="/icon.svg">
@@ -3060,63 +3070,90 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
 <title>Wall Dashboard Control v{DASHBOARD_VERSION}</title>
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
-  body {{ background: #070C16; color: #F8FAFC; padding: 14px 14px 78px; max-width: 560px; margin: 0 auto; }}
-  .top-bar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }}
-  h1 {{ font-size: 1.22rem; color: #38BDF8; letter-spacing: 0.2px; }}
-  .top-badges {{ display: flex; align-items: center; gap: 6px; }}
-  .ver-pill {{ background: #172554; color: #7DD3FC; border: 1px solid #1D4ED8; border-radius: 999px; padding: 3px 10px; font-size: 0.74rem; font-weight: 700; }}
+  body {{
+    background: radial-gradient(circle at 12% 0%, rgba(185, 28, 28, 0.24), transparent 46%), #080406;
+    color: #FEFCE8; padding: 14px 14px 78px; max-width: 560px; margin: 0 auto;
+  }}
+  body.theme-classic {{ background: #070C16; color: #F8FAFC; }}
+  .top-bar {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 8px; flex-wrap: wrap; }}
+  h1 {{ font-size: 1.18rem; color: #FACC15; letter-spacing: 0.2px; }}
+  body.theme-classic h1 {{ color: #38BDF8; }}
+  .top-badges {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
+  .ver-pill {{ background: #450D14; color: #FDE047; border: 1px solid #D97706; border-radius: 999px; padding: 3px 10px; font-size: 0.74rem; font-weight: 700; }}
+  body.theme-classic .ver-pill {{ background: #172554; color: #7DD3FC; border-color: #1D4ED8; }}
+  .ui-pill {{ background: #0C2A44; color: #7DD3FC; border: 1px solid #38BDF8; border-radius: 999px; padding: 3px 9px; font-size: 0.72rem; font-weight: 700; cursor: pointer; width: auto; margin-top: 0; }}
+  body.theme-classic .ui-pill {{ background: #1E293B; color: #CBD5E1; border-color: #334155; }}
   .health-pill {{ border-radius: 999px; padding: 3px 10px; font-size: 0.74rem; font-weight: 800; border: 1px solid #065F46; background: #06281E; color: #34D399; }}
   .health-warn {{ border-color: #92400E; background: #2A1906; color: #FBBF24; }}
   .health-crit {{ border-color: #991B1B; background: #2A0A0A; color: #FCA5A5; }}
   .status-strip {{ display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }}
-  .pill {{ display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; background: #151F32; border: 1px solid #22324F; color: #CBD5E1; }}
+  .pill {{ display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; background: #170B10; border: 1px solid rgba(245, 158, 11, 0.35); color: #FDE68A; }}
+  body.theme-classic .pill {{ background: #151F32; border-color: #22324F; color: #CBD5E1; }}
   .pill-ok {{ border-color: #065F46; color: #34D399; background: #06281E; }}
   .pill-warn {{ border-color: #92400E; color: #FBBF24; background: #2A1906; }}
   .pill-err {{ border-color: #991B1B; color: #FCA5A5; background: #2A0A0A; }}
-  .tabs {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 12px; background: #0D1526; padding: 5px; border-radius: 12px; border: 1px solid #1E2E4A; }}
-  .tab-btn {{ padding: 8px 4px; border-radius: 8px; border: none; background: transparent; color: #94A3B8; font-size: 0.8rem; font-weight: 700; cursor: pointer; margin-top: 0; }}
-  .tab-btn.active {{ background: #0284C7; color: #FFFFFF; }}
+  .tabs {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 12px; background: #14090D; padding: 5px; border-radius: 12px; border: 1px solid rgba(245, 158, 11, 0.34); }}
+  body.theme-classic .tabs {{ background: #0D1526; border-color: #1E2E4A; }}
+  .tab-btn {{ padding: 8px 4px; border-radius: 8px; border: none; background: transparent; color: #D6C7B2; font-size: 0.8rem; font-weight: 700; cursor: pointer; margin-top: 0; }}
+  body.theme-classic .tab-btn {{ color: #94A3B8; }}
+  .tab-btn.active {{ background: #B91C1C; color: #FEF08A; box-shadow: inset 0 0 0 1px #F59E0B; }}
+  body.theme-classic .tab-btn.active {{ background: #0284C7; color: #FFFFFF; box-shadow: none; }}
   .tab-panel {{ display: none; }}
   .tab-panel.active {{ display: block; }}
-  .card {{ background: #111A2C; border-radius: 14px; padding: 14px; margin-bottom: 12px; border: 1px solid #1E2E4A; }}
-  .card h2 {{ font-size: 0.78rem; margin-bottom: 10px; color: #94A3B8; text-transform: uppercase; letter-spacing: 0.8px; display: flex; justify-content: space-between; align-items: center; }}
+  .card {{ background: linear-gradient(160deg, #160A0F, #0E070B); border-radius: 14px; padding: 14px; margin-bottom: 12px; border: 1px solid rgba(245, 158, 11, 0.34); }}
+  body.theme-classic .card {{ background: #111A2C; border-color: #1E2E4A; }}
+  .card h2 {{ font-size: 0.78rem; margin-bottom: 10px; color: #FACC15; text-transform: uppercase; letter-spacing: 0.8px; display: flex; justify-content: space-between; align-items: center; }}
+  body.theme-classic .card h2 {{ color: #94A3B8; }}
   .stat-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }}
-  .stat-box {{ background: #0B1220; border: 1px solid #1C2A44; border-radius: 10px; padding: 8px 10px; }}
-  .stat-k {{ font-size: 0.67rem; color: #64748B; text-transform: uppercase; font-weight: 700; }}
-  .stat-v {{ font-size: 1.0rem; font-weight: 700; color: #F8FAFC; margin-top: 2px; }}
-  .stat-s {{ font-size: 0.69rem; color: #94A3B8; margin-top: 1px; }}
+  .stat-box {{ background: #1D0D13; border: 1px solid rgba(245, 158, 11, 0.3); border-top: 2px solid #38BDF8; border-radius: 10px; padding: 8px 10px; }}
+  body.theme-classic .stat-box {{ background: #0B1220; border-color: #1C2A44; border-top-width: 1px; }}
+  .stat-k {{ font-size: 0.67rem; color: #FCD34D; text-transform: uppercase; font-weight: 700; }}
+  body.theme-classic .stat-k {{ color: #64748B; }}
+  .stat-v {{ font-size: 1.0rem; font-weight: 700; color: #E0F2FE; margin-top: 2px; }}
+  body.theme-classic .stat-v {{ color: #F8FAFC; }}
+  .stat-s {{ font-size: 0.69rem; color: #D6C7B2; margin-top: 1px; }}
+  body.theme-classic .stat-s {{ color: #94A3B8; }}
   .svc-row {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }}
   .svc-chip {{ padding: 3px 8px; border-radius: 6px; font-size: 0.72rem; font-weight: 700; background: #0B1220; border: 1px solid #1E293B; color: #94A3B8; }}
   .svc-on {{ color: #34D399; border-color: #065F46; background: #072219; }}
   .svc-off {{ color: #FCA5A5; border-color: #991B1B; background: #260B0B; }}
   button, input, select {{ width: 100%; padding: 10px 12px; border-radius: 9px; border: none; font-size: 0.9rem; margin-top: 6px; }}
-  input, select {{ background: #09111E; color: #F8FAFC; border: 1px solid #334155; }}
+  input, select {{ background: #0B0508; color: #FEFCE8; border: 1px solid rgba(245, 158, 11, 0.35); }}
+  body.theme-classic input, body.theme-classic select {{ background: #09111E; color: #F8FAFC; border-color: #334155; }}
   input[type=checkbox] {{ width: 18px; height: 18px; margin: 0; accent-color: #38BDF8; }}
-  button {{ background: #0284C7; color: #FFFFFF; font-weight: 600; cursor: pointer; transition: transform 0.1s, opacity 0.15s; }}
+  button {{ background: #991B1B; border: 1px solid #D97706; color: #FEFCE8; font-weight: 600; cursor: pointer; transition: transform 0.1s, opacity 0.15s; }}
+  body.theme-classic button {{ background: #0284C7; border: none; color: #FFFFFF; }}
   button:active {{ transform: scale(0.97); }}
   .btn-row {{ display: flex; gap: 8px; margin-top: 6px; }}
   .btn-row button, .btn-row select, .btn-row input {{ flex: 1; margin-top: 0; }}
   .page-grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }}
-  .page-grid button {{ margin-top: 0; background: #16243D; border: 1px solid #263B61; color: #E2E8F0; }}
-  .page-grid button.active {{ background: #0284C7; border-color: #38BDF8; color: #FFFFFF; }}
-  .btn-amber {{ background: #D97706 !important; border-color: #F59E0B !important; }}
+  .page-grid button {{ margin-top: 0; background: #1B0D13; border: 1px solid rgba(245, 158, 11, 0.35); color: #FEFCE8; }}
+  body.theme-classic .page-grid button {{ background: #16243D; border-color: #263B61; color: #E2E8F0; }}
+  .page-grid button.active {{ background: #0C2A44; border-color: #38BDF8; color: #7DD3FC; }}
+  body.theme-classic .page-grid button.active {{ background: #0284C7; border-color: #38BDF8; color: #FFFFFF; }}
+  .btn-amber {{ background: #B45309 !important; border-color: #F59E0B !important; }}
   .btn-green {{ background: #059669 !important; border-color: #10B981 !important; }}
-  .btn-red {{ background: #DC2626 !important; border-color: #EF4444 !important; }}
-  .btn-muted {{ background: #1E293B !important; color: #CBD5E1 !important; }}
+  .btn-red {{ background: #DC2626 !important; border-color: #FACC15 !important; }}
+  .btn-muted {{ background: #261218 !important; border-color: rgba(245, 158, 11, 0.3) !important; color: #FDE68A !important; }}
+  body.theme-classic .btn-muted {{ background: #1E293B !important; border-color: transparent !important; color: #CBD5E1 !important; }}
   .range-wrap {{ display: flex; align-items: center; gap: 10px; margin-top: 6px; }}
   input[type=range] {{ flex: 1; padding: 0; height: 8px; accent-color: #38BDF8; background: transparent; border: none; }}
   .links-grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }}
-  .link-btn {{ display: block; text-align: center; text-decoration: none; padding: 10px; border-radius: 9px; background: #0B1220; border: 1px solid #22324F; color: #7DD3FC; font-weight: 600; font-size: 0.85rem; }}
-  .list-item {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; background: #0B1220; border: 1px solid #1C2A44; border-radius: 10px; padding: 9px 11px; margin-bottom: 7px; }}
+  .link-btn {{ display: block; text-align: center; text-decoration: none; padding: 10px; border-radius: 9px; background: #170A0F; border: 1px solid rgba(245, 158, 11, 0.34); color: #7DD3FC; font-weight: 600; font-size: 0.85rem; }}
+  body.theme-classic .link-btn {{ background: #0B1220; border-color: #22324F; }}
+  .list-item {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; background: #14090D; border: 1px solid rgba(245, 158, 11, 0.28); border-radius: 10px; padding: 9px 11px; margin-bottom: 7px; }}
+  body.theme-classic .list-item {{ background: #0B1220; border-color: #1C2A44; }}
   .list-main {{ flex: 1; min-width: 0; }}
-  .list-title {{ font-size: 0.9rem; font-weight: 700; color: #F8FAFC; word-break: break-word; }}
-  .list-sub {{ font-size: 0.74rem; color: #94A3B8; margin-top: 2px; }}
+  .list-title {{ font-size: 0.9rem; font-weight: 700; color: #FEFCE8; word-break: break-word; }}
+  .list-sub {{ font-size: 0.74rem; color: #D6C7B2; margin-top: 2px; }}
   .mini-btn {{ width: auto; padding: 6px 10px; font-size: 0.76rem; margin-top: 0; }}
   .field-row {{ display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; }}
   .field-row label {{ font-size: 0.84rem; color: #CBD5E1; flex: 1; }}
   .field-row input:not([type=checkbox]), .field-row select {{ width: 55%; margin-top: 0; padding: 7px 10px; font-size: 0.86rem; }}
-  .log-box {{ background: #050912; border: 1px solid #1C2A44; border-radius: 10px; padding: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.72rem; color: #94A3B8; max-height: 260px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; line-height: 1.45; }}
-  #toast {{ position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #0F172A; color: #38BDF8; border: 1px solid #38BDF8; padding: 9px 16px; border-radius: 999px; font-size: 0.85rem; font-weight: 600; opacity: 0; pointer-events: none; transition: opacity 0.2s; z-index: 99; max-width: 90%; text-align: center; }}
+  .log-box {{ background: #090507; border: 1px solid rgba(245, 158, 11, 0.28); border-radius: 10px; padding: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.72rem; color: #D6C7B2; max-height: 260px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; line-height: 1.45; }}
+  body.theme-classic .log-box {{ background: #050912; border-color: #1C2A44; color: #94A3B8; }}
+  #toast {{ position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #14090D; color: #38BDF8; border: 1px solid #FACC15; padding: 9px 16px; border-radius: 999px; font-size: 0.85rem; font-weight: 600; opacity: 0; pointer-events: none; transition: opacity 0.2s; z-index: 99; max-width: 90%; text-align: center; }}
+  body.theme-classic #toast {{ background: #0F172A; border-color: #38BDF8; }}
   #toast.show {{ opacity: 1; }}
 </style>
 </head>
@@ -3124,8 +3161,9 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
   <div class="top-bar">
     <h1>Wall Dashboard Remote</h1>
     <div class="top-badges">
+      <button type="button" id="wallUiBtn" class="ui-pill" onclick="toggleWallUiTheme()">&#9889; Stark HUD</button>
       <span id="pHealth" class="health-pill">Health --</span>
-      <span class="ver-pill">v{DASHBOARD_VERSION}</span>
+      <span class="ver-pill">MK85 v{DASHBOARD_VERSION}</span>
     </div>
   </div>
   <div class="status-strip">
@@ -3205,6 +3243,7 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
         <span style="font-size:0.8rem;color:#94A3B8;">100%</span>
       </div>
       <div class="btn-row" style="margin-top:10px;">
+        <button class="btn-red" onclick="setTheme('ironman')">&#9889; Iron Man</button>
         <button class="btn-muted" onclick="setTheme('auto')">Auto</button>
         <button class="btn-muted" onclick="setTheme('day')">Day</button>
         <button class="btn-muted" onclick="setTheme('evening')">Evening</button>
@@ -3373,6 +3412,21 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
   function toggleTimeFmt() {{ postApi("time_format", {{}}); }}
   function toggleNightSleep() {{ postApi("night_sleep", {{}}); }}
   function setTheme(t) {{ postApi("theme", {{theme: t}}); }}
+  function applyWallUiTheme(mode) {{
+    const isClassic = (mode === "classic");
+    document.body.classList.toggle("theme-classic", isClassic);
+    const b = document.getElementById("wallUiBtn");
+    if (b) b.innerHTML = isClassic ? "&#9889; Iron Man" : "&#9889; Stark HUD";
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", isClassic ? "#0B1120" : "#080406");
+  }}
+  function toggleWallUiTheme() {{
+    const next = document.body.classList.contains("theme-classic") ? "ironman" : "classic";
+    try {{ localStorage.setItem("vh_wall_ui_theme", next); }} catch (e) {{}}
+    applyWallUiTheme(next);
+    showToast(next === "classic" ? "Classic Remote UI" : "Mark-85 Stark HUD");
+  }}
+  applyWallUiTheme((function () {{ try {{ return localStorage.getItem("vh_wall_ui_theme") || "ironman"; }} catch (e) {{ return "ironman"; }} }})());
   function setCelebration(m) {{ postApi("celebration", {{mode: m}}); }}
   function setTimer(secs) {{ postApi("timer", {{seconds: secs}}); }}
   function setCustomTimer() {{
@@ -3646,7 +3700,7 @@ class PhoneControlHandler(BaseHTTPRequestHandler):
                 resp = {"status": f"Switched to slide {p + 1}"}
             elif endpoint == "theme":
                 th = str(data.get("theme", "auto")).lower()
-                if th in ("auto", "day", "evening", "night", "oled"):
+                if th in ("ironman", "auto", "day", "evening", "night", "oled"):
                     STATE.theme_switch_req = th
                     resp = {"status": f"Theme set to {th.upper()}"}
                 else:
@@ -3985,8 +4039,8 @@ class DashboardApp:
         self.sidebar_w = 440
         self.right_w = screen_w - self.sidebar_w
 
-        self.current_theme_name = "day"
-        self.theme = THEMES["day"]
+        self.current_theme_name = "ironman"
+        self.theme = THEMES["ironman"]
         self.key_hints_visible = False
         self.burn_shift_x = 0
         self.burn_shift_y = 0
@@ -6136,8 +6190,8 @@ class DashboardApp:
                 CONFIG.update(fresh)
         refresh_events_state()
         self.lbl_location.config(text=safe_tcl(f"LOCATION: {CONFIG.get('location_name', 'Chennai')}"))
-        pref = str(CONFIG.get("theme", "auto")).lower()
-        if pref in ("day", "evening", "night", "oled"):
+        pref = str(CONFIG.get("theme", "ironman")).lower()
+        if pref in ("ironman", "day", "evening", "night", "oled"):
             STATE.night_mode_active = (pref == "night")
             self.apply_theme(pref)
         else:
@@ -6199,8 +6253,8 @@ class DashboardApp:
         self.set_page(page_idx)
 
     def cycle_theme(self):
-        order = ["day", "evening", "night", "oled"]
-        cur = self.current_theme_name if self.current_theme_name in order else "day"
+        order = ["ironman", "day", "evening", "night", "oled"]
+        cur = self.current_theme_name if self.current_theme_name in order else "ironman"
         nxt = order[(order.index(cur) + 1) % len(order)]
         CONFIG["theme"] = nxt
         STATE.night_mode_active = (nxt == "night")
@@ -6230,8 +6284,8 @@ class DashboardApp:
             set_screen_brightness(n_cfg.get("brightness_day", 1.0))
 
     def update_theme_and_brightness(self):
-        pref = str(CONFIG.get("theme", "auto")).lower()
-        if pref in ("day", "evening", "night", "oled"):
+        pref = str(CONFIG.get("theme", "ironman")).lower()
+        if pref in ("ironman", "day", "evening", "night", "oled"):
             self.apply_theme(pref)
         elif not STATE.night_mode_active:
             self._apply_auto_theme_now()
@@ -6627,6 +6681,27 @@ class DashboardApp:
 
         self.weather_icon.set_bg(card_bg)
         self.news_bar.update_theme(self.theme)
+
+        is_im = (theme_name == "ironman")
+        hdr_bg = "#120609" if is_im else "#070C16"
+        try:
+            self.header_frame.config(bg=hdr_bg)
+            self.lbl_alert_banner.config(bg=hdr_bg)
+            self.page_dots_frame.config(bg=hdr_bg)
+            self.hw_icons_frame.config(bg=hdr_bg)
+            self.lbl_header_status.config(bg=hdr_bg, fg="#FCD34D" if is_im else "#94A3B8")
+            for dl in getattr(self, "page_dot_labels", []):
+                dl.config(bg=hdr_bg)
+            if is_im:
+                self.lbl_ver_pill.config(text=f"MK85 v{DASHBOARD_VERSION}", bg="#7F1D1D", fg="#FDE047")
+                self.cycle_progress_canvas.config(bg="#1E0B10")
+                self.cycle_progress_canvas.itemconfig(self._progress_bar_id, fill="#F59E0B")
+            else:
+                self.lbl_ver_pill.config(text=f"v{DASHBOARD_VERSION}", bg="#172554", fg="#7DD3FC")
+                self.cycle_progress_canvas.config(bg="#0F172A")
+                self.cycle_progress_canvas.itemconfig(self._progress_bar_id, fill=accent)
+        except Exception:
+            pass
 
     def quit_app(self):
         log_msg("Dashboard exited cleanly by user (Esc)")

@@ -1028,6 +1028,45 @@ class TestFullStackV19(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_ironman_stark_hud_theme_across_all_uis(self):
+        hub = _load_module("hub_ironman_test", REPO_ROOT / "hub" / "vickyhome-hub.py")
+        # 1. Wall Display config + THEMES + Wall Remote HTML + /api/theme + Telegram /theme
+        self.assertEqual(self.dash.DEFAULT_CONFIG["theme"], "ironman")
+        self.assertIn("ironman", self.dash.THEMES)
+        c_wr, _, b_wr = self._req("/")
+        self.assertEqual(c_wr, 200)
+        wr_html = b_wr.decode("utf-8")
+        self.assertIn("toggleWallUiTheme", wr_html)
+        self.assertIn("setTheme('ironman')", wr_html)
+        self.assertIn("theme-classic", wr_html)
+
+        c_th, _, b_th = self._req("/api/theme", method="POST", body={"theme": "ironman"})
+        self.assertEqual(c_th, 200)
+        self.assertIn("IRONMAN", json.loads(b_th.decode("utf-8"))["status"])
+
+        bot_cfg = {"DASH_URL": self.base_url, "DASH_TOKEN": "TEST_SECRET_TOKEN_19"}
+        self.assertIn("IRONMAN", self.bot.cmd_theme(bot_cfg, "ironman"))
+
+        # 2. Projector Cinema Theater & Remote HTML
+        c_ct, _, b_ct = self._req("/", base=self.cin_url, token=None)
+        self.assertEqual(c_ct, 200)
+        ct_html = b_ct.decode("utf-8")
+        self.assertIn("toggleCinTheme", ct_html)
+        self.assertIn("theme-classic", ct_html)
+
+        c_cr, _, b_cr = self._req("/remote", base=self.cin_url, token=None)
+        self.assertEqual(c_cr, 200)
+        cr_html = b_cr.decode("utf-8")
+        self.assertIn("toggleCinRemTheme", cr_html)
+        self.assertIn("theme-classic", cr_html)
+
+        # 3. VickyHome Hub HTML & SVG icon
+        self.assertIn("toggleHubUiTheme", hub.HUB_HTML)
+        self.assertIn("theme-classic", hub.HUB_HTML)
+        self.assertIn("MK85", hub.HUB_HTML)
+        self.assertIn("theme:'ironman'", hub.HUB_HTML)
+        self.assertIn("<svg", hub.ICON_SVG)
+
     def test_hub_security_cam_live_snap_and_timeline(self):
         hub = _load_module("hub_snap_test", REPO_ROOT / "hub" / "vickyhome-hub.py")
         td = Path(tempfile.mkdtemp(prefix="hub_sec_snap_"))

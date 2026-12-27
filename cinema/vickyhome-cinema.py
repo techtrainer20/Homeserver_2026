@@ -954,24 +954,39 @@ THEATER_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<meta name="theme-color" content="#05070B">
+<meta name="theme-color" content="#080406">
 <title>VickyHome Cinema v__VERSION__</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
   :root {
-    --bg: #05070B; --panel: #0C121E; --card: #121B2B; --border: #1F2D45;
-    --fg: #F8FAFC; --sub: #94A3B8; --red: #E50914; --cyan: #38BDF8; --green: #10B981; --amber: #F59E0B;
+    --bg: #080406; --panel: #12090D; --card: #1A0D13; --border: rgba(245, 158, 11, 0.35);
+    --fg: #FEFCE8; --sub: #D6C7B2; --red: #DC2626; --gold: #FACC15; --cyan: #38BDF8; --green: #10B981; --amber: #F59E0B;
   }
-  body { background: var(--bg); color: var(--fg); min-height: 100vh; overflow-x: hidden; }
+  body {
+    background: radial-gradient(circle at 15% 0%, rgba(185, 28, 28, 0.24), transparent 44%), radial-gradient(circle at 88% 8%, rgba(56, 189, 248, 0.14), transparent 36%), var(--bg);
+    color: var(--fg); min-height: 100vh; overflow-x: hidden;
+  }
+  body.theme-classic {
+    --bg: #05070B; --panel: #0C121E; --card: #121B2B; --border: #1F2D45;
+    --fg: #F8FAFC; --sub: #94A3B8; --red: #E50914; --gold: #F8FAFC;
+    background: var(--bg);
+  }
   header {
-    position: sticky; top: 0; z-index: 30; background: rgba(5, 7, 11, 0.96);
+    position: sticky; top: 0; z-index: 30; background: rgba(12, 5, 8, 0.94); backdrop-filter: blur(10px);
     border-bottom: 1px solid var(--border); padding: 10px 20px;
     display: flex; flex-wrap: wrap; align-items: center; gap: 10px; justify-content: space-between;
   }
+  body.theme-classic header { background: rgba(5, 7, 11, 0.96); }
   .brand { display: flex; align-items: center; gap: 10px; }
-  .logo-dot { width: 12px; height: 12px; border-radius: 50%; background: var(--red); box-shadow: 0 0 12px var(--red); }
-  .brand h1 { font-size: 1.25rem; font-weight: 800; letter-spacing: 0.3px; }
-  .ver-pill { font-size: 0.72rem; color: var(--cyan); background: #0C1F38; border: 1px solid #1D4ED8; border-radius: 999px; padding: 2px 8px; font-weight: 700; }
+  .logo-dot {
+    width: 14px; height: 14px; border-radius: 50%; background: var(--cyan); border: 2px solid #FACC15;
+    box-shadow: 0 0 12px var(--cyan), 0 0 6px var(--red);
+  }
+  body.theme-classic .logo-dot { width: 12px; height: 12px; border: none; background: var(--red); box-shadow: 0 0 12px var(--red); }
+  .brand h1 { font-size: 1.25rem; font-weight: 800; letter-spacing: 0.3px; color: #FEF08A; }
+  body.theme-classic .brand h1 { color: var(--fg); }
+  .ver-pill { font-size: 0.72rem; color: #FDE047; background: #450D14; border: 1px solid #D97706; border-radius: 999px; padding: 2px 8px; font-weight: 700; }
+  body.theme-classic .ver-pill { color: var(--cyan); background: #0C1F38; border-color: #1D4ED8; }
   .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; flex: 1; justify-content: flex-end; }
   .search-in {
     background: var(--panel); color: var(--fg); border: 2px solid var(--border); border-radius: 9px;
@@ -1181,6 +1196,7 @@ THEATER_HTML = r"""<!DOCTYPE html>
     </div>
     <div class="toolbar" id="topBar">
       <input type="text" id="searchBox" class="search-in" placeholder="Search..." oninput="renderGrid()" />
+      <button class="btn" id="btnCinTheme" onclick="toggleCinTheme()">&#9889; Stark HUD</button>
       <button class="btn btn-purple" onclick="surpriseMe()">Surprise Me</button>
       <button class="btn" onclick="openRemoteHelp()">Phone Remote</button>
       <button id="btnCinemaMode" class="btn" onclick="toggleCinemaMode()">Cinema Mode: OFF</button>
@@ -2308,6 +2324,22 @@ THEATER_HTML = r"""<!DOCTYPE html>
     }
   });
 
+  function applyCinTheme(mode) {
+    const isClassic = (mode === "classic");
+    document.body.classList.toggle("theme-classic", isClassic);
+    const b = document.getElementById("btnCinTheme");
+    if (b) b.innerHTML = isClassic ? "&#9889; Iron Man" : "&#9889; Stark HUD";
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", isClassic ? "#05070B" : "#080406");
+  }
+  function toggleCinTheme() {
+    const next = document.body.classList.contains("theme-classic") ? "ironman" : "classic";
+    try { localStorage.setItem("vh_cin_ui_theme", next); } catch (e) {}
+    applyCinTheme(next);
+    showToast(next === "classic" ? "Classic Cinema UI" : "Stark Theater HUD");
+  }
+  applyCinTheme((function () { try { return localStorage.getItem("vh_cin_ui_theme") || "ironman"; } catch (e) { return "ironman"; } })());
+
   loadLibrary(false);
 </script>
 </body>
@@ -2320,43 +2352,57 @@ PHONE_REMOTE_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<meta name="theme-color" content="#05070B">
+<meta name="theme-color" content="#080406">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Projector Cinema Remote v__VERSION__</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-  body { background: #05070B; color: #F8FAFC; padding: 14px 14px 70px; max-width: 520px; margin: 0 auto; }
-  .hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
-  h1 { font-size: 1.2rem; color: #F87171; }
-  .pill { font-size: 0.74rem; padding: 3px 10px; border-radius: 999px; background: #0C1F38; border: 1px solid #1D4ED8; color: #7DD3FC; font-weight: 700; }
-  .card { background: #101827; border: 1px solid #1F2D45; border-radius: 14px; padding: 13px; margin-bottom: 12px; }
-  .card h2 { font-size: 0.76rem; color: #94A3B8; text-transform: uppercase; letter-spacing: 0.7px; margin-bottom: 10px; display: flex; justify-content: space-between; }
-  .now-title { font-size: 1.05rem; font-weight: 800; color: #F8FAFC; margin-bottom: 4px; }
+  body { background: radial-gradient(circle at 12% 0%, rgba(185, 28, 28, 0.24), transparent 46%), #080406; color: #FEFCE8; padding: 14px 14px 70px; max-width: 520px; margin: 0 auto; }
+  body.theme-classic { background: #05070B; color: #F8FAFC; }
+  .hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 6px; flex-wrap: wrap; }
+  h1 { font-size: 1.2rem; color: #FACC15; }
+  body.theme-classic h1 { color: #F87171; }
+  .pill { font-size: 0.74rem; padding: 3px 10px; border-radius: 999px; background: #450D14; border: 1px solid #D97706; color: #FDE047; font-weight: 700; }
+  body.theme-classic .pill { background: #0C1F38; border-color: #1D4ED8; color: #7DD3FC; }
+  .ui-pill { flex: 0 0 auto; font-size: 0.72rem; padding: 4px 9px; border-radius: 999px; background: #0C2A44; border: 1px solid #38BDF8; color: #7DD3FC; font-weight: 700; cursor: pointer; }
+  body.theme-classic .ui-pill { background: #1B2840; border-color: #2A3F63; color: #CBD5E1; }
+  .card { background: linear-gradient(160deg, #160A0F, #0E070B); border: 1px solid rgba(245, 158, 11, 0.34); border-radius: 14px; padding: 13px; margin-bottom: 12px; }
+  body.theme-classic .card { background: #101827; border-color: #1F2D45; }
+  .card h2 { font-size: 0.76rem; color: #FACC15; text-transform: uppercase; letter-spacing: 0.7px; margin-bottom: 10px; display: flex; justify-content: space-between; }
+  body.theme-classic .card h2 { color: #94A3B8; }
+  .now-title { font-size: 1.05rem; font-weight: 800; color: #FEFCE8; margin-bottom: 4px; }
   .now-meta { font-size: 0.82rem; color: #7DD3FC; }
   .row { display: flex; gap: 8px; margin-top: 8px; }
   button, input { border-radius: 10px; border: none; font-size: 0.92rem; font-weight: 700; }
-  button { flex: 1; padding: 11px 8px; background: #1B2840; color: #F8FAFC; border: 1px solid #2A3F63; cursor: pointer; }
+  button { flex: 1; padding: 11px 8px; background: #210F16; color: #FEFCE8; border: 1px solid rgba(245, 158, 11, 0.34); cursor: pointer; }
+  body.theme-classic button { background: #1B2840; color: #F8FAFC; border-color: #2A3F63; }
   button:active { transform: scale(0.96); }
   .b-play { background: #059669; border-color: #34D399; }
   .b-pause { background: #D97706; border-color: #FBBF24; }
-  .b-red { background: #DC2626; border-color: #F87171; }
-  .b-cyan { background: #0284C7; border-color: #38BDF8; }
-  input { width: 100%; padding: 9px 12px; background: #070C16; color: #FFF; border: 1px solid #334155; font-weight: 500; margin-bottom: 8px; }
+  .b-red { background: #DC2626; border-color: #FACC15; }
+  .b-cyan { background: #0C2A44; border-color: #38BDF8; color: #7DD3FC; }
+  input { width: 100%; padding: 9px 12px; background: #0B0508; color: #FFF; border: 1px solid rgba(245, 158, 11, 0.34); font-weight: 500; margin-bottom: 8px; }
+  body.theme-classic input { background: #070C16; border-color: #334155; }
   .movie-list { max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 7px; }
-  .m-item { display: flex; align-items: center; gap: 10px; background: #090F1C; border: 1px solid #1E2E4A; border-radius: 10px; padding: 7px; }
+  .m-item { display: flex; align-items: center; gap: 10px; background: #14090D; border: 1px solid rgba(245, 158, 11, 0.28); border-radius: 10px; padding: 7px; }
+  body.theme-classic .m-item { background: #090F1C; border-color: #1E2E4A; }
   .m-item img { width: 42px; height: 62px; border-radius: 6px; object-fit: cover; flex-shrink: 0; }
   .m-info { flex: 1; min-width: 0; }
   .m-t { font-size: 0.9rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .m-s { font-size: 0.74rem; color: #94A3B8; margin-top: 2px; }
+  .m-s { font-size: 0.74rem; color: #D6C7B2; margin-top: 2px; }
   .m-go { flex: 0 0 auto; padding: 8px 12px; font-size: 0.82rem; }
-  #toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #0F172A; color: #38BDF8; border: 1px solid #38BDF8; padding: 8px 16px; border-radius: 999px; font-size: 0.84rem; font-weight: 700; opacity: 0; transition: opacity 0.2s; pointer-events: none; }
+  #toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: #14090D; color: #38BDF8; border: 1px solid #FACC15; padding: 8px 16px; border-radius: 999px; font-size: 0.84rem; font-weight: 700; opacity: 0; transition: opacity 0.2s; pointer-events: none; }
+  body.theme-classic #toast { background: #0F172A; border-color: #38BDF8; }
   #toast.show { opacity: 1; }
 </style>
 </head>
 <body>
   <div class="hdr">
     <h1>Projector Remote</h1>
-    <span class="pill" id="connPill">Connecting...</span>
+    <div style="display:flex;gap:6px;align-items:center;">
+      <button type="button" id="cinRemUiBtn" class="ui-pill" onclick="toggleCinRemTheme()">&#9889; Stark HUD</button>
+      <span class="pill" id="connPill">Connecting...</span>
+    </div>
   </div>
 
   <div class="card">
@@ -2450,6 +2496,21 @@ PHONE_REMOTE_HTML = r"""<!DOCTYPE html>
       }
     }).catch(() => {});
   }
+  function applyCinRemTheme(mode) {
+    const isClassic = (mode === "classic");
+    document.body.classList.toggle("theme-classic", isClassic);
+    const b = document.getElementById("cinRemUiBtn");
+    if (b) b.innerHTML = isClassic ? "&#9889; Iron Man" : "&#9889; Stark HUD";
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", isClassic ? "#05070B" : "#080406");
+  }
+  function toggleCinRemTheme() {
+    const next = document.body.classList.contains("theme-classic") ? "ironman" : "classic";
+    try { localStorage.setItem("vh_cin_ui_theme", next); } catch (e) {}
+    applyCinRemTheme(next);
+    showToast(next === "classic" ? "Classic Remote" : "Stark HUD Remote");
+  }
+  applyCinRemTheme((function () { try { return localStorage.getItem("vh_cin_ui_theme") || "ironman"; } catch (e) { return "ironman"; } })());
   fetch("/api/library").then(r => r.json()).then(d => { movies = d.items || []; renderMovies(); });
   refreshState();
   setInterval(refreshState, 3000);

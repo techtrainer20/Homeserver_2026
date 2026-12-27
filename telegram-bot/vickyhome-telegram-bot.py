@@ -1469,8 +1469,8 @@ def cmd_slide(cfg, arg):
 
 def cmd_theme(cfg, arg):
     th = (arg or "").strip().lower()
-    if th not in ("auto", "day", "evening", "night", "oled"):
-        return "Usage: /theme <auto | day | evening | night | oled>"
+    if th not in ("ironman", "auto", "day", "evening", "night", "oled"):
+        return "Usage: /theme <ironman | auto | day | evening | night | oled>"
     res, err = dash_api(cfg, "/api/theme", method="POST", payload={"theme": th})
     return f"Dashboard error: {err}" if err else res.get("status", f"Theme set to {th}")
 
