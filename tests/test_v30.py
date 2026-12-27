@@ -993,6 +993,41 @@ class TestFullStackV19(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_dashboard_wifi_and_bt_icon_detection(self):
+        td = Path(tempfile.mkdtemp(prefix="dash_wifibt_"))
+        try:
+            sys_net = td / "net"
+            wlan = sys_net / "wlp3s0"
+            (wlan / "wireless").mkdir(parents=True)
+            (wlan / "operstate").write_text("down\n", encoding="utf-8")
+            (wlan / "carrier").write_text("0\n", encoding="utf-8")
+
+            sys_bt = td / "bluetooth"
+            (sys_bt / "hci0").mkdir(parents=True)
+
+            proc_w = td / "wireless"
+            proc_w.write_text("Inter-|\n face |\n", encoding="utf-8")
+
+            prev_bt = self.dash.STATE.system.get("bt_connected", False)
+            self.dash.STATE.system["bt_connected"] = False
+            try:
+                off_res = self.dash.detect_wifi_and_bt(sys_net=str(sys_net), proc_wireless=str(proc_w), sys_bt=str(sys_bt))
+                self.assertFalse(off_res["wifi_connected"])
+                self.assertFalse(off_res["bt_connected"])
+
+                # Connect Wi-Fi and Bluetooth link
+                (wlan / "operstate").write_text("up\n", encoding="utf-8")
+                (wlan / "carrier").write_text("1\n", encoding="utf-8")
+                (sys_bt / "hci0:11").mkdir(parents=True)
+                on_res = self.dash.detect_wifi_and_bt(sys_net=str(sys_net), proc_wireless=str(proc_w), sys_bt=str(sys_bt))
+                self.assertTrue(on_res["wifi_connected"])
+                self.assertEqual(on_res["wifi_iface"], "wlp3s0")
+                self.assertTrue(on_res["bt_connected"])
+            finally:
+                self.dash.STATE.system["bt_connected"] = prev_bt
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
