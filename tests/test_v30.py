@@ -994,6 +994,7 @@ class TestFullStackV19(unittest.TestCase):
             shutil.rmtree(td, ignore_errors=True)
 
     def test_dashboard_wifi_and_bt_icon_detection(self):
+        hub = _load_module("hub_wifibt_test", REPO_ROOT / "hub" / "vickyhome-hub.py")
         td = Path(tempfile.mkdtemp(prefix="dash_wifibt_"))
         try:
             sys_net = td / "net"
@@ -1009,13 +1010,15 @@ class TestFullStackV19(unittest.TestCase):
             proc_w.write_text("Inter-|\n face |\n", encoding="utf-8")
 
             prev_bt = self.dash.STATE.system.get("bt_connected", False)
+            prev_wifi = self.dash.STATE.system.get("wifi_connected", False)
             self.dash.STATE.system["bt_connected"] = False
+            self.dash.STATE.system["wifi_connected"] = False
             try:
                 off_res = self.dash.detect_wifi_and_bt(sys_net=str(sys_net), proc_wireless=str(proc_w), sys_bt=str(sys_bt))
                 self.assertFalse(off_res["wifi_connected"])
                 self.assertFalse(off_res["bt_connected"])
 
-                # Connect Wi-Fi and Bluetooth link
+                # Connect Wi-Fi and Bluetooth link (standard operstate=up)
                 (wlan / "operstate").write_text("up\n", encoding="utf-8")
                 (wlan / "carrier").write_text("1\n", encoding="utf-8")
                 (sys_bt / "hci0:11").mkdir(parents=True)
@@ -1023,8 +1026,31 @@ class TestFullStackV19(unittest.TestCase):
                 self.assertTrue(on_res["wifi_connected"])
                 self.assertEqual(on_res["wifi_iface"], "wlp3s0")
                 self.assertTrue(on_res["bt_connected"])
+
+                # Broadcom wl / Debian 10 quirk: operstate=unknown, carrier=1, DEVTYPE=wlan, empty /proc/net/wireless
+                shutil.rmtree(wlan)
+                wl2 = sys_net / "eth1"
+                wl2.mkdir(parents=True)
+                (wl2 / "uevent").write_text("DEVTYPE=wlan\nINTERFACE=eth1\n", encoding="utf-8")
+                (wl2 / "operstate").write_text("unknown\n", encoding="utf-8")
+                (wl2 / "carrier").write_text("1\n", encoding="utf-8")
+                shutil.rmtree(sys_bt / "hci0:11")
+                (sys_bt / "hci0:1a").mkdir(parents=True)
+                wl_res = self.dash.detect_wifi_and_bt(sys_net=str(sys_net), proc_wireless=str(proc_w), sys_bt=str(sys_bt))
+                self.assertTrue(wl_res["wifi_connected"])
+                self.assertEqual(wl_res["wifi_iface"], "eth1")
+                self.assertTrue(wl_res["bt_connected"])
+
+                # Hub quick detector & Home Snapshot badges
+                backend = hub.HubBackend({"HOST": "127.0.0.1", "PORT": "0", "LAN_ONLY": "1"})
+                hub_res = backend.detect_wifi_bt_quick(sys_net=str(sys_net), proc_wireless=str(proc_w), sys_bt=str(sys_bt))
+                self.assertTrue(hub_res["wifi_connected"])
+                self.assertTrue(hub_res["bt_connected"])
+                self.assertIn("wifiTopBadge", hub.HUB_HTML)
+                self.assertIn("btTopBadge", hub.HUB_HTML)
             finally:
                 self.dash.STATE.system["bt_connected"] = prev_bt
+                self.dash.STATE.system["wifi_connected"] = prev_wifi
         finally:
             shutil.rmtree(td, ignore_errors=True)
 

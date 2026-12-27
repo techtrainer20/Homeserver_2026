@@ -833,6 +833,7 @@ def detect_wifi_and_bt(sys_net="/sys/class/net", proc_wireless="/proc/net/wirele
     """Ultra-lightweight (<0.2ms, zero subprocess) /sys & /proc detector for active Wi-Fi & Bluetooth links."""
     wifi_connected = False
     wifi_iface = ""
+    is_real_sys = (sys_net == "/sys/class/net")
     try:
         wireless_ifaces = set()
         if os.path.isfile(proc_wireless):
@@ -845,10 +846,23 @@ def detect_wifi_and_bt(sys_net="/sys/class/net", proc_wireless="/proc/net/wirele
         if os.path.isdir(sys_net):
             for iface in sorted(os.listdir(sys_net)):
                 ip_dir = os.path.join(sys_net, iface)
-                if not (os.path.isdir(os.path.join(ip_dir, "wireless")) or os.path.isdir(os.path.join(ip_dir, "phy80211")) or iface in wireless_ifaces):
+                is_wlan = (
+                    os.path.isdir(os.path.join(ip_dir, "wireless"))
+                    or os.path.isdir(os.path.join(ip_dir, "phy80211"))
+                    or iface in wireless_ifaces
+                )
+                if not is_wlan and os.path.isfile(os.path.join(ip_dir, "uevent")):
+                    try:
+                        with open(os.path.join(ip_dir, "uevent"), "r", encoding="utf-8", errors="replace") as uf:
+                            if "DEVTYPE=wlan" in uf.read():
+                                is_wlan = True
+                    except Exception:
+                        pass
+                if not is_wlan:
                     continue
                 op_state = ""
                 carrier = ""
+                flags_val = 0
                 try:
                     with open(os.path.join(ip_dir, "operstate"), "r", encoding="utf-8", errors="replace") as f:
                         op_state = f.read().strip().lower()
@@ -859,7 +873,18 @@ def detect_wifi_and_bt(sys_net="/sys/class/net", proc_wireless="/proc/net/wirele
                         carrier = f.read().strip()
                 except Exception:
                     pass
-                if op_state == "up" or (carrier == "1" and iface in wireless_ifaces):
+                try:
+                    with open(os.path.join(ip_dir, "flags"), "r", encoding="utf-8", errors="replace") as f:
+                        flags_val = int(f.read().strip(), 0)
+                except Exception:
+                    pass
+                is_up_flag = bool(flags_val & 0x1)
+                is_running_flag = bool(flags_val & 0x40)
+                if (
+                    op_state == "up"
+                    or (carrier == "1" and op_state != "down")
+                    or (op_state == "unknown" and is_up_flag and (is_running_flag or iface in wireless_ifaces))
+                ):
                     wifi_connected = True
                     wifi_iface = iface
                     break
@@ -869,13 +894,21 @@ def detect_wifi_and_bt(sys_net="/sys/class/net", proc_wireless="/proc/net/wirele
     except Exception:
         pass
 
+    if not wifi_connected and is_real_sys:
+        try:
+            if bool(STATE.system.get("wifi_connected", False)):
+                wifi_connected = True
+                wifi_iface = wifi_iface or str(STATE.system.get("wifi_iface", "") or "wlan")
+        except Exception:
+            pass
+
     bt_sysfs = False
     try:
         if os.path.isdir(sys_bt):
             for entry in os.listdir(sys_bt):
                 if entry.startswith("hci") and ":" in entry:
                     left, right = entry.split(":", 1)
-                    if left[3:].isdigit() and right.isdigit():
+                    if left[3:].isdigit() and len(right) > 0:
                         bt_sysfs = True
                         break
     except Exception:
@@ -1583,31 +1616,92 @@ def _read_security_status():
     return armed, events, last_str
 
 def _read_bt_connected():
-    if not os.path.isdir("/sys/class/bluetooth") or not shutil.which("bluetoothctl"):
+    if not os.path.isdir("/sys/class/bluetooth"):
         return False
     try:
-        r = subprocess.run(
-            ["bluetoothctl", "devices"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=2,
-        )
-        out = (r.stdout or b"").decode("utf-8", errors="ignore")
-        for line in out.splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and parts[0] == "Device":
-                mac = parts[1]
-                r2 = subprocess.run(
-                    ["bluetoothctl", "info", mac],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2,
-                )
-                if "Connected: yes" in (r2.stdout or b"").decode("utf-8", errors="ignore"):
+        for entry in os.listdir("/sys/class/bluetooth"):
+            if entry.startswith("hci") and ":" in entry:
+                left, right = entry.split(":", 1)
+                if left[3:].isdigit() and len(right) > 0:
                     return True
     except Exception:
         pass
+    if shutil.which("hcitool"):
+        try:
+            r = subprocess.run(
+                ["hcitool", "con"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+            out = (r.stdout or b"").decode("utf-8", errors="ignore")
+            for line in out.splitlines():
+                if "ACL " in line or "SCO " in line or "LE " in line:
+                    return True
+        except Exception:
+            pass
+    if not shutil.which("bluetoothctl"):
+        return False
+    try:
+        for subcmd in (["bluetoothctl", "devices"], ["bluetoothctl", "paired-devices"]):
+            r = subprocess.run(
+                subcmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+            out = (r.stdout or b"").decode("utf-8", errors="ignore")
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "Device":
+                    mac = parts[1]
+                    r2 = subprocess.run(
+                        ["bluetoothctl", "info", mac],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2,
+                    )
+                    if "Connected: yes" in (r2.stdout or b"").decode("utf-8", errors="ignore"):
+                        return True
+    except Exception:
+        pass
     return False
+
+
+def _read_wifi_connected():
+    if shutil.which("nmcli"):
+        try:
+            r = subprocess.run(
+                ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "dev"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+            if r.returncode == 0:
+                for line in (r.stdout or b"").decode("utf-8", errors="ignore").splitlines():
+                    parts = line.split(":")
+                    if len(parts) >= 3 and parts[1] == "wifi" and parts[2] == "connected":
+                        return True, parts[0]
+        except Exception:
+            pass
+    if shutil.which("iwgetid"):
+        try:
+            r = subprocess.run(
+                ["iwgetid", "-r"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+            if r.returncode == 0 and (r.stdout or b"").strip():
+                return True, "wlan"
+        except Exception:
+            pass
+    return False, ""
 
 
 def system_stats_worker():
@@ -1625,6 +1719,7 @@ def system_stats_worker():
     last_lan_ip = _get_lan_ip()
     last_usb = _read_usb_status()
     last_bt_conn = _read_bt_connected()
+    last_wifi_conn, last_wifi_iface = _read_wifi_connected()
     last_sec = _read_security_status()
     prev_sec_events = last_sec[1]
     prev_inet_offline = False
@@ -1798,6 +1893,7 @@ def system_stats_worker():
                 last_services = _read_core_services()
                 last_usb = _read_usb_status()
                 last_bt_conn = _read_bt_connected()
+                last_wifi_conn, last_wifi_iface = _read_wifi_connected()
                 last_lan_ip = _get_lan_ip()
             if adguard_tick % 2 == 0:
                 last_sec = _read_security_status()
@@ -1837,6 +1933,8 @@ def system_stats_worker():
                 STATE.system["disk_free_gb"] = disk_free_gb
                 STATE.system["usb_status"] = last_usb
                 STATE.system["bt_connected"] = last_bt_conn
+                STATE.system["wifi_connected"] = last_wifi_conn
+                STATE.system["wifi_iface"] = last_wifi_iface
                 STATE.system["uptime_str"] = uptime_str
                 STATE.system["battery_status"] = bat_status
                 STATE.system["battery_percent"] = bat_percent
@@ -4796,7 +4894,8 @@ class DashboardApp:
             if self.lbl_sec_pill.winfo_ismapped():
                 self.lbl_sec_pill.pack_forget()
 
-        hdr_bg = "#070C16"
+        is_im = (getattr(self, "current_theme_name", "") == "ironman")
+        hdr_bg = "#120609" if is_im else "#070C16"
         if active_msg:
             if active_msg_prio == "urgent" or "ALERT" in active_msg:
                 hdr_bg = "#991B1B"
@@ -4814,7 +4913,7 @@ class DashboardApp:
         self.page_dots_frame.config(bg=hdr_bg)
         self.hw_icons_frame.config(bg=hdr_bg)
         self._update_peripheral_icons(hdr_bg)
-        self.lbl_header_status.config(bg=hdr_bg, fg="#FFFFFF" if active_msg else "#94A3B8")
+        self.lbl_header_status.config(bg=hdr_bg, fg="#FFFFFF" if active_msg else ("#FCD34D" if is_im else "#94A3B8"))
 
         page_names = ["Main", "Weather", "System", "Money", "Sky Dome", "Flight Radar", "Server Photos"]
         cur_p = page_names[STATE.active_page] if 0 <= STATE.active_page < len(page_names) else "Main"

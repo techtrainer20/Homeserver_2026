@@ -212,6 +212,7 @@ def run_cmd(cmd, timeout=8):
     try:
         p = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
@@ -1823,6 +1824,111 @@ class HubBackend:
             return False, f"Wall display error: {err}"
         return True, f"Flashed 'Welcome Home, {clean_name}!' on wall display"
 
+    def detect_wifi_bt_quick(self, sys_net="/sys/class/net", proc_wireless="/proc/net/wireless", sys_bt="/sys/class/bluetooth"):
+        now_t = time.time()
+        cache = getattr(self, "_netbt_cache", None)
+        is_real = (sys_net == "/sys/class/net" and sys_bt == "/sys/class/bluetooth")
+        if is_real and cache and (now_t - cache[0]) < 8.0:
+            return dict(cache[1])
+
+        wifi_connected = False
+        wifi_iface = ""
+        try:
+            wireless_ifaces = set()
+            if os.path.isfile(proc_wireless):
+                with open(proc_wireless, "r", encoding="utf-8", errors="replace") as pf:
+                    for line in pf.readlines()[2:]:
+                        if ":" in line:
+                            iface = line.split(":", 1)[0].strip()
+                            if iface:
+                                wireless_ifaces.add(iface)
+            if os.path.isdir(sys_net):
+                for iface in sorted(os.listdir(sys_net)):
+                    ip_dir = os.path.join(sys_net, iface)
+                    is_wlan = (
+                        os.path.isdir(os.path.join(ip_dir, "wireless"))
+                        or os.path.isdir(os.path.join(ip_dir, "phy80211"))
+                        or iface in wireless_ifaces
+                    )
+                    if not is_wlan and os.path.isfile(os.path.join(ip_dir, "uevent")):
+                        try:
+                            with open(os.path.join(ip_dir, "uevent"), "r", encoding="utf-8", errors="replace") as uf:
+                                if "DEVTYPE=wlan" in uf.read():
+                                    is_wlan = True
+                        except Exception:
+                            pass
+                    if not is_wlan:
+                        continue
+                    op_state, carrier, flags_val = "", "", 0
+                    try:
+                        with open(os.path.join(ip_dir, "operstate"), "r", encoding="utf-8", errors="replace") as f:
+                            op_state = f.read().strip().lower()
+                    except Exception:
+                        pass
+                    try:
+                        with open(os.path.join(ip_dir, "carrier"), "r", encoding="utf-8", errors="replace") as f:
+                            carrier = f.read().strip()
+                    except Exception:
+                        pass
+                    try:
+                        with open(os.path.join(ip_dir, "flags"), "r", encoding="utf-8", errors="replace") as f:
+                            flags_val = int(f.read().strip(), 0)
+                    except Exception:
+                        pass
+                    if (
+                        op_state == "up"
+                        or (carrier == "1" and op_state != "down")
+                        or (op_state == "unknown" and (flags_val & 0x1) and ((flags_val & 0x40) or iface in wireless_ifaces))
+                    ):
+                        wifi_connected = True
+                        wifi_iface = iface
+                        break
+        except Exception:
+            pass
+
+        bt_connected = False
+        try:
+            if os.path.isdir(sys_bt):
+                for entry in os.listdir(sys_bt):
+                    if entry.startswith("hci") and ":" in entry:
+                        left, right = entry.split(":", 1)
+                        if left[3:].isdigit() and len(right) > 0:
+                            bt_connected = True
+                            break
+        except Exception:
+            pass
+
+        if is_real and not wifi_connected and shutil.which("nmcli"):
+            rc, out, _ = run_cmd(["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "dev"], timeout=2)
+            if rc == 0 and out:
+                for line in out.splitlines():
+                    parts = line.split(":")
+                    if len(parts) >= 3 and parts[1] == "wifi" and parts[2] == "connected":
+                        wifi_connected = True
+                        wifi_iface = parts[0]
+                        break
+
+        if is_real and not bt_connected and os.path.isdir(sys_bt):
+            if shutil.which("hcitool"):
+                rc_h, out_h, _ = run_cmd(["hcitool", "con"], timeout=2)
+                if rc_h == 0 and any(tok in out_h for tok in ("ACL ", "SCO ", "LE ")):
+                    bt_connected = True
+            if not bt_connected and shutil.which("bluetoothctl"):
+                rc_b, out_b, _ = run_cmd(["bluetoothctl", "devices"], timeout=2)
+                if rc_b == 0 and out_b:
+                    for line in out_b.splitlines()[:10]:
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[0] == "Device":
+                            _, info_b, _ = run_cmd(["bluetoothctl", "info", parts[1]], timeout=2)
+                            if "Connected: yes" in info_b:
+                                bt_connected = True
+                                break
+
+        res = {"wifi_connected": wifi_connected, "wifi_iface": wifi_iface, "bt_connected": bt_connected}
+        if is_real:
+            self._netbt_cache = (now_t, dict(res))
+        return res
+
     def get_overview(self):
         sys_m = self.get_system_metrics()
         dash = self.dash_status()
@@ -1847,6 +1953,7 @@ class HubBackend:
             "version": HUB_VERSION,
             "score": score,
             "system": sys_m,
+            "net_bt": self.detect_wifi_bt_quick(),
             "dashboard": dash,
             "cinema": cin,
             "adguard": ag,
@@ -2206,7 +2313,11 @@ HUB_HTML = r"""<!DOCTYPE html>
       <div class="card">
         <div class="card-hdr">
           <div class="card-title">Live Server Snapshot</div>
-          <span class="badge ok" id="celBadge">Theme: Auto</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <span class="badge" id="wifiTopBadge" onclick="switchTab('connect')" style="cursor:pointer;display:none;">&#128246; Wi-Fi</span>
+            <span class="badge" id="btTopBadge" onclick="switchTab('connect')" style="cursor:pointer;display:none;">&#128225; BT</span>
+            <span class="badge ok" id="celBadge">Theme: Auto</span>
+          </div>
         </div>
         <div class="metrics-grid">
           <div class="metric-box"><div class="k">RAM Free</div><div class="v" id="mRam">--</div><div class="s" id="mSwap">Swap --</div></div>
@@ -3182,6 +3293,28 @@ HUB_HTML = r"""<!DOCTYPE html>
     const sp = document.getElementById("scorePill");
     sp.textContent = "Health " + d.score + "/100";
     sp.className = "score-pill" + (d.score < 70 ? " bad" : (d.score < 90 ? " warn" : ""));
+
+    const nb = d.net_bt || {};
+    const wb = document.getElementById("wifiTopBadge");
+    if (wb) {
+      if (nb.wifi_connected) {
+        wb.style.display = "inline-flex";
+        wb.className = "badge ok";
+        wb.innerHTML = "&#128246; WIFI";
+      } else {
+        wb.style.display = "none";
+      }
+    }
+    const bb = document.getElementById("btTopBadge");
+    if (bb) {
+      if (nb.bt_connected) {
+        bb.style.display = "inline-flex";
+        bb.className = "badge ok";
+        bb.innerHTML = "&#128225; BT";
+      } else {
+        bb.style.display = "none";
+      }
+    }
 
     document.getElementById("mRam").textContent = (mem.avail_mb || 0) + " MB";
     document.getElementById("mSwap").textContent = "of " + (mem.total_mb || 0) + " MB • Swap " + (mem.swap_pct || 0) + "%";
