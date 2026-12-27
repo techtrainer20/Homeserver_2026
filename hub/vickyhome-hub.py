@@ -18,6 +18,7 @@ import datetime
 import ipaddress
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -610,6 +611,25 @@ class HubBackend:
             pass
         return ""
 
+    def _git_base_cmd(self, repo):
+        try:
+            st = os.stat(repo)
+            if os.geteuid() == 0 and st.st_uid != 0 and shutil.which("runuser"):
+                owner = pwd.getpwuid(st.st_uid).pw_name
+                if owner and owner != "root":
+                    return ["runuser", "-u", owner, "--", "git", "-C", repo]
+        except Exception:
+            pass
+        return ["git", "-c", f"safe.directory={repo}", "-C", repo]
+
+    def _run_git(self, repo, args, timeout=6):
+        cmd = self._git_base_cmd(repo) + list(args)
+        rc, out, err = run_cmd(cmd, timeout=timeout)
+        if rc != 0 and "dubious ownership" in (err or "").lower():
+            run_cmd(["git", "config", "--global", "--add", "safe.directory", repo], timeout=4)
+            rc, out, err = run_cmd(["git", "-C", repo] + list(args), timeout=timeout)
+        return rc, out, err
+
     def get_update_status(self, fetch=False):
         repo = self.find_repo_dir()
         running = self._is_update_running()
@@ -625,29 +645,28 @@ class HubBackend:
                 "error": "Cloned repo not found (expected ~/Homeserver_2026 or REPO_DIR in /etc/vickyhome-hub.conf)",
             }
 
-        git_base = ["git", "-c", f"safe.directory={repo}", "-C", repo]
         fetch_err = ""
         if fetch:
-            rc_f, _, err_f = run_cmd(git_base + ["fetch", "origin", "--quiet"], timeout=18)
+            rc_f, _, err_f = self._run_git(repo, ["fetch", "origin", "--quiet"], timeout=18)
             if rc_f != 0:
                 fetch_err = err_f or "git fetch failed"
 
-        _, branch, _ = run_cmd(git_base + ["rev-parse", "--abbrev-ref", "HEAD"], timeout=4)
+        _, branch, _ = self._run_git(repo, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=4)
         branch = branch or "main"
-        _, local_sha, _ = run_cmd(git_base + ["rev-parse", "--short", "HEAD"], timeout=4)
-        _, local_msg, _ = run_cmd(git_base + ["log", "-1", "--format=%s"], timeout=4)
+        _, local_sha, _ = self._run_git(repo, ["rev-parse", "--short", "HEAD"], timeout=4)
+        _, local_msg, _ = self._run_git(repo, ["log", "-1", "--format=%s"], timeout=4)
 
-        rc_u, upstream, _ = run_cmd(git_base + ["rev-parse", "--abbrev-ref", "@{u}"], timeout=4)
+        rc_u, upstream, _ = self._run_git(repo, ["rev-parse", "--abbrev-ref", "@{u}"], timeout=4)
         if rc_u != 0 or not upstream:
             upstream = f"origin/{branch}"
 
         behind = 0
-        rc_c, cnt_out, _ = run_cmd(git_base + ["rev-list", "--count", f"HEAD..{upstream}"], timeout=4)
+        rc_c, cnt_out, _ = self._run_git(repo, ["rev-list", "--count", f"HEAD..{upstream}"], timeout=4)
         if rc_c == 0 and cnt_out.isdigit():
             behind = int(cnt_out)
 
-        _, remote_sha, _ = run_cmd(git_base + ["rev-parse", "--short", upstream], timeout=4)
-        _, remote_msg, _ = run_cmd(git_base + ["log", "-1", "--format=%s", upstream], timeout=4)
+        _, remote_sha, _ = self._run_git(repo, ["rev-parse", "--short", upstream], timeout=4)
+        _, remote_msg, _ = self._run_git(repo, ["log", "-1", "--format=%s", upstream], timeout=4)
 
         return {
             "ok": not bool(fetch_err),
@@ -2589,6 +2608,9 @@ HUB_HTML = r"""<!DOCTYPE html>
       }
       if (u.running) {
         bdg.textContent = "Updating...";
+        bdg.className = "badge amber";
+      } else if (u.fetch_error) {
+        bdg.textContent = "Check Error";
         bdg.className = "badge amber";
       } else if (u.update_available) {
         bdg.textContent = u.behind + " update" + (u.behind > 1 ? "s" : "") + " ready";
