@@ -441,6 +441,9 @@ DEFAULT_SECURITY_DEVICE = "/dev/v4l/by-id/usb-Generic_HD_camera-video-index0"
 SECURITY_STATE_PATH = "/var/lib/vickyhome-tgbot/security_state.json"
 SECURITY_LOG_PATH = "/var/lib/vickyhome-tgbot/security_events.log"
 SECURITY_WORK_DIR = "/var/lib/vickyhome-tgbot"
+SECURITY_SNAP_DIR = "/var/lib/vickyhome-tgbot/security_snaps"
+SECURITY_LATEST_SNAP = "latest_manual.jpg"
+_SNAP_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.jpg$")
 SECURITY_STATE_LOCK = threading.Lock()
 SNAP_LOCK = threading.Lock()
 
@@ -693,6 +696,53 @@ class _ClipRecorder:
                 pass
 
 
+def _is_valid_snap_name(name):
+    return bool(name) and isinstance(name, str) and ".." not in name and bool(_SNAP_NAME_RE.match(name))
+
+
+def _save_security_snapshot_file(filename, jpg_bytes, keep_events=12):
+    if not _is_valid_snap_name(filename) or not jpg_bytes:
+        return ""
+    try:
+        os.makedirs(SECURITY_SNAP_DIR, exist_ok=True)
+        os.chmod(SECURITY_SNAP_DIR, 0o755)
+        target = os.path.join(SECURITY_SNAP_DIR, filename)
+        fd, tmp_p = tempfile.mkstemp(prefix="secsnap_", suffix=".jpg", dir=SECURITY_SNAP_DIR)
+        with os.fdopen(fd, "wb") as f:
+            f.write(jpg_bytes)
+        os.chmod(tmp_p, 0o644)
+        os.replace(tmp_p, target)
+        ev_files = sorted(
+            f for f in os.listdir(SECURITY_SNAP_DIR)
+            if f.startswith("evt_") and f.endswith(".jpg")
+        )
+        if len(ev_files) > keep_events:
+            for old_f in ev_files[: len(ev_files) - keep_events]:
+                try:
+                    os.remove(os.path.join(SECURITY_SNAP_DIR, old_f))
+                except Exception:
+                    pass
+        return filename
+    except Exception as e:
+        print(f"[security snap save error] {e}", file=sys.stderr, flush=True)
+        return ""
+
+
+def _record_latest_snapshot(snap_file, source="manual"):
+    if not snap_file:
+        return None
+    ts_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    info = {"ts": ts_str, "file": snap_file, "source": source}
+    with SECURITY_STATE_LOCK:
+        st = _atomic_json_read(SECURITY_STATE_PATH, {})
+        st["latest_snapshot"] = info
+        try:
+            _atomic_json_write(SECURITY_STATE_PATH, st, prefix="secst_", mode=0o644)
+        except Exception as e:
+            print(f"[security latest_snapshot save error] {e}", file=sys.stderr, flush=True)
+    return info
+
+
 def _set_security_armed_flag(armed):
     with SECURITY_STATE_LOCK:
         st = _atomic_json_read(SECURITY_STATE_PATH, {})
@@ -703,7 +753,7 @@ def _set_security_armed_flag(armed):
             print(f"[security armed flag error] {e}", file=sys.stderr, flush=True)
 
 
-def _append_security_event(event_type, detail_str, snapshot_sent=False, clip_sec=0.0):
+def _append_security_event(event_type, detail_str, snapshot_sent=False, clip_sec=0.0, snap_file=""):
     now_dt = datetime.datetime.now()
     ts_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
     log_line = f"{ts_str} | {event_type} | {detail_str}\n"
@@ -736,11 +786,12 @@ def _append_security_event(event_type, detail_str, snapshot_sent=False, clip_sec
             "type": event_type,
             "detail": detail_str,
             "clip_sec": round(clip_sec, 1),
+            "snap_file": snap_file or "",
         }
         st["last_event"] = entry
         recent = list(st.get("recent_events") or [])
         recent.append(entry)
-        st["recent_events"] = recent[-10:]
+        st["recent_events"] = recent[-12:]
         try:
             _atomic_json_write(SECURITY_STATE_PATH, st, prefix="secst_", mode=0o644)
         except Exception as e:
@@ -860,6 +911,7 @@ class SecurityMonitor:
         )
 
     def capture_instant_snapshot(self, cfg):
+        _ensure_cv2()
         if cv2 is None or np is None:
             pref = cfg.get("SECURITY_DEVICE", DEFAULT_SECURITY_DEVICE)
             return capture_snapshot(device=pref, fallback_device="/dev/video0", resolution="640x480", skip_frames=8)
@@ -915,6 +967,38 @@ class SecurityMonitor:
         armed = self.is_armed()
         with SECURITY_STATE_LOCK:
             st = _atomic_json_read(SECURITY_STATE_PATH, {})
+        recent = list(st.get("recent_events") or [])
+        valid_recent = []
+        for ev in reversed(recent[-12:]):
+            if not isinstance(ev, dict):
+                continue
+            item = dict(ev)
+            sf = item.get("snap_file") or ""
+            if sf and not (_is_valid_snap_name(sf) and os.path.isfile(os.path.join(SECURITY_SNAP_DIR, sf))):
+                item["snap_file"] = ""
+            valid_recent.append(item)
+        latest_snap = st.get("latest_snapshot") if isinstance(st.get("latest_snapshot"), dict) else None
+        if latest_snap:
+            ls_file = latest_snap.get("file") or ""
+            if not (_is_valid_snap_name(ls_file) and os.path.isfile(os.path.join(SECURITY_SNAP_DIR, ls_file))):
+                latest_snap = None
+        if latest_snap is None:
+            manual_p = os.path.join(SECURITY_SNAP_DIR, SECURITY_LATEST_SNAP)
+            if os.path.isfile(manual_p):
+                try:
+                    mtime = datetime.datetime.fromtimestamp(os.path.getmtime(manual_p)).strftime("%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    mtime = ""
+                latest_snap = {"ts": mtime, "file": SECURITY_LATEST_SNAP, "source": "manual"}
+        if latest_snap is None:
+            for item in valid_recent:
+                if item.get("snap_file"):
+                    latest_snap = {
+                        "ts": item.get("ts", ""),
+                        "file": item["snap_file"],
+                        "source": str(item.get("type", "event")).lower(),
+                    }
+                    break
         return {
             "ok": True,
             "armed": armed,
@@ -925,6 +1009,8 @@ class SecurityMonitor:
             "person_events": int(st.get("person_events", 0) or 0),
             "motion_events": int(st.get("motion_events", 0) or 0),
             "last_event": st.get("last_event"),
+            "recent_events": valid_recent,
+            "latest_snapshot": latest_snap,
         }
 
     def status_text(self, cfg):
@@ -1136,15 +1222,21 @@ class SecurityMonitor:
                             args=(cfg, f"{banner} ({ts_disp[-11:]})", "SECURITY", "urgent", 90),
                             daemon=True,
                         ).start()
+                        saved_snap = ""
                         if ok_jpg:
+                            jpg_bytes = jpg_buf.tobytes()
+                            ev_fname = f"evt_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:19]}.jpg"
+                            saved_snap = _save_security_snapshot_file(ev_fname, jpg_bytes)
+                            if saved_snap:
+                                _record_latest_snapshot(saved_snap, source=ev_type.lower())
                             threading.Thread(
                                 target=self._safe_send,
-                                args=(token, chat_id, send_photo, jpg_buf.tobytes()),
+                                args=(token, chat_id, send_photo, jpg_bytes),
                                 kwargs={"caption": snap_caption},
                                 daemon=True,
                             ).start()
 
-                        _append_security_event(ev_type, detail_s, snapshot_sent=ok_jpg, clip_sec=clip_sec)
+                        _append_security_event(ev_type, detail_s, snapshot_sent=ok_jpg, clip_sec=clip_sec, snap_file=saved_snap)
 
                         try:
                             rec = _ClipRecorder(640, 480, fps=fps)
@@ -1753,6 +1845,14 @@ def make_security_api_handler(cfg, token, chat_id, monitor=None):
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_bytes(self, raw, ctype, status=200):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
         def do_GET(self):
             if not self._authorized():
                 self._send_json({"ok": False, "error": "Unauthorized"}, status=403)
@@ -1760,6 +1860,23 @@ def make_security_api_handler(cfg, token, chat_id, monitor=None):
             path = urllib.parse.urlparse(self.path).path
             if path == "/api/security/status":
                 self._send_json(mon.get_status_dict(cfg))
+                return
+            if path.startswith("/api/security/snap/"):
+                fname = urllib.parse.unquote(path[len("/api/security/snap/"):])
+                if "/" in fname or "\\" in fname or not _is_valid_snap_name(fname):
+                    self._send_json({"ok": False, "error": "Invalid snapshot name"}, status=400)
+                    return
+                snap_root = os.path.realpath(SECURITY_SNAP_DIR)
+                fpath = os.path.realpath(os.path.join(SECURITY_SNAP_DIR, fname))
+                if not fpath.startswith(snap_root + os.sep) or not os.path.isfile(fpath):
+                    self._send_json({"ok": False, "error": "Snapshot not found"}, status=404)
+                    return
+                try:
+                    with open(fpath, "rb") as f:
+                        raw = f.read()
+                    self._send_bytes(raw, "image/jpeg", status=200)
+                except Exception as e:
+                    self._send_json({"ok": False, "error": f"Read error: {e}"}, status=500)
                 return
             self._send_json({"ok": False, "error": "Not found"}, status=404)
 
@@ -1823,6 +1940,19 @@ def make_security_api_handler(cfg, token, chat_id, monitor=None):
                             daemon=True,
                         ).start()
                 self._send_json({"ok": True, "armed": False, "was_armed": was_armed, "status": msg}, status=200)
+                return
+
+            if path == "/api/security/snapshot":
+                jpg_bytes, err = mon.capture_instant_snapshot(cfg)
+                if not jpg_bytes:
+                    self._send_json({"ok": False, "error": err or "Could not capture snapshot"}, status=409)
+                    return
+                saved = _save_security_snapshot_file(SECURITY_LATEST_SNAP, jpg_bytes)
+                if not saved:
+                    self._send_json({"ok": False, "error": "Failed to save snapshot"}, status=500)
+                    return
+                info = _record_latest_snapshot(saved, source="manual") or {"ts": "", "file": saved, "source": "manual"}
+                self._send_json({"ok": True, "ts": info.get("ts", ""), "file": saved, "bytes": len(jpg_bytes)}, status=200)
                 return
 
             self._send_json({"ok": False, "error": "Not found"}, status=404)
