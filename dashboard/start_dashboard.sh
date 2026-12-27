@@ -8,8 +8,10 @@ export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
 exec 200>/tmp/start_dashboard.lock
 flock -n 200 || exit 0
 
-# Wait ~15s for desktop, X11, and network
-sleep 15
+# Wait ~15s for desktop, X11, and network (skip when restarted live by update.sh)
+if [ "${DASH_FAST_START:-0}" != "1" ]; then
+    sleep 15
+fi
 
 # Disable screen blanking & DPMS
 xset s off 2>/dev/null || true

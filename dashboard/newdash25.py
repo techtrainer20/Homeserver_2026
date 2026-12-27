@@ -1672,10 +1672,11 @@ def _read_bt_connected():
 
 
 def _read_wifi_connected():
-    if shutil.which("nmcli"):
+    nmcli_bin = shutil.which("nmcli") or ("/usr/bin/nmcli" if os.path.isfile("/usr/bin/nmcli") else None)
+    if nmcli_bin:
         try:
             r = subprocess.run(
-                ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "dev"],
+                [nmcli_bin, "-t", "-f", "DEVICE,TYPE,STATE", "dev"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -1684,14 +1685,15 @@ def _read_wifi_connected():
             if r.returncode == 0:
                 for line in (r.stdout or b"").decode("utf-8", errors="ignore").splitlines():
                     parts = line.split(":")
-                    if len(parts) >= 3 and parts[1] == "wifi" and parts[2] == "connected":
+                    if len(parts) >= 3 and parts[1] == "wifi" and parts[2].lower().startswith("connected"):
                         return True, parts[0]
         except Exception:
             pass
-    if shutil.which("iwgetid"):
+    iwgetid_bin = shutil.which("iwgetid") or ("/sbin/iwgetid" if os.path.isfile("/sbin/iwgetid") else None)
+    if iwgetid_bin:
         try:
             r = subprocess.run(
-                ["iwgetid", "-r"],
+                [iwgetid_bin, "-r"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -1701,6 +1703,24 @@ def _read_wifi_connected():
                 return True, "wlan"
         except Exception:
             pass
+    iw_bin = shutil.which("iw") or ("/sbin/iw" if os.path.isfile("/sbin/iw") else None)
+    if iw_bin and os.path.isdir("/sys/class/net"):
+        for iface in sorted(os.listdir("/sys/class/net")):
+            ip_dir = os.path.join("/sys/class/net", iface)
+            if not (os.path.isdir(os.path.join(ip_dir, "wireless")) or os.path.isdir(os.path.join(ip_dir, "phy80211"))):
+                continue
+            try:
+                r = subprocess.run(
+                    [iw_bin, "dev", iface, "link"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                )
+                if r.returncode == 0 and "Connected to " in (r.stdout or b"").decode("utf-8", errors="ignore"):
+                    return True, iface
+            except Exception:
+                pass
     return False, ""
 
 

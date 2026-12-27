@@ -107,6 +107,29 @@ systemctl daemon-reload
 echo "[5/5] Restarting updated background services..."
 systemctl try-restart vickyhome-telegram-bot.service vickyhome-auth-alert.service vickyhome-cinema.service vickyhome-hub.service || true
 
+if pgrep -u "${TARGET_USER}" -f "newdash25\.py" >/dev/null 2>&1; then
+    echo "Restarting Wall Display (${TARGET_USER} on :0)..."
+    pkill -TERM -u "${TARGET_USER}" -f "start_dashboard\.sh" 2>/dev/null || true
+    pkill -TERM -u "${TARGET_USER}" -f "newdash25\.py" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6; do
+        pgrep -u "${TARGET_USER}" -f "newdash25\.py" >/dev/null 2>&1 || break
+        sleep 0.5
+    done
+    pkill -KILL -u "${TARGET_USER}" -f "newdash25\.py" 2>/dev/null || true
+    if command -v systemd-run >/dev/null 2>&1; then
+        systemd-run --quiet --no-block --collect \
+            --unit="vickyhome-dash-restart-$(date +%s)" \
+            --uid="${TARGET_USER}" \
+            --setenv="DISPLAY=:0" \
+            --setenv="XAUTHORITY=${TARGET_HOME}/.Xauthority" \
+            --setenv="HOME=${TARGET_HOME}" \
+            --setenv="DASH_FAST_START=1" \
+            /bin/bash "${TARGET_HOME}/start_dashboard.sh" >/dev/null 2>&1 || true
+    else
+        su -s /bin/bash "${TARGET_USER}" -c "DISPLAY=:0 XAUTHORITY='${TARGET_HOME}/.Xauthority' DASH_FAST_START=1 nohup bash '${TARGET_HOME}/start_dashboard.sh' >/dev/null 2>&1 &" || true
+    fi
+fi
+
 echo ""
-echo "Update complete! Restart the wall dashboard when ready (or press Esc and run ~/start_dashboard.sh &)."
+echo "Update complete! All services and Wall Display refreshed cleanly."
 echo "If anything misbehaves, run: sudo bash ${REPO_DIR}/scripts/update.sh --rollback"

@@ -630,8 +630,14 @@ class HubBackend:
         rc, st, _ = run_cmd(["systemctl", "is-active", "vickyhome-web-update.service"], timeout=2)
         if rc == 0 and st in ("active", "activating"):
             return True
-        rc_p, out_p, _ = run_cmd(["pgrep", "-f", "scripts/update.sh"], timeout=2)
-        return (rc_p == 0 and bool(out_p))
+        rc_p, out_p, _ = run_cmd(["pgrep", "-fa", "scripts/update.sh"], timeout=2)
+        if rc_p == 0 and out_p:
+            for line in out_p.splitlines():
+                if "test_v30" in line or "bash -n" in line or "pgrep" in line:
+                    continue
+                if line.strip():
+                    return True
+        return False
 
     def _read_update_log(self, max_lines=45):
         try:
